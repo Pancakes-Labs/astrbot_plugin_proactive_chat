@@ -682,6 +682,93 @@
                     }
                 }
             },
+            "tool_settings": {
+                "description": "🔧 链式工具调用",
+                "type": "object",
+                "hint": "开启后模型可在一轮主动消息内多次调用工具，发送动作由代理工具收集后统一投递。",
+                "items": {
+                    "enabled": {
+                        "description": "启用链式工具调用",
+                        "type": "bool",
+                        "default": true,
+                        "hint": "关闭时完全保持旧行为（单轮生成，不执行任何工具）。"
+                    },
+                    "mode": {
+                        "description": "工具基础范围",
+                        "type": "string",
+                        "options": [
+                            "readonly",
+                            "allowlist",
+                            "all",
+                            "off"
+                        ],
+                        "labels": [
+                            "仅放开只读工具",
+                            "仅放开白名单",
+                            "全部（除危险工具）",
+                            "关闭工具"
+                        ],
+                        "default": "readonly",
+                        "hint": "决定基础工具集合。readonly 用内置只读集合；allowlist 只用下方白名单；all 用除危险工具外的全部；off 完全不执行工具循环，等同关闭本功能。无论选哪个，下方两列都会在此基础上叠加生效。"
+                    },
+                    "allowed_tools": {
+                        "description": "额外放行的工具名",
+                        "type": "list",
+                        "default": [],
+                        "hint": "在基础范围之外再强制放行这些工具，填写 AstrBot 工具名。危险工具即使在此登记也会被拒绝。"
+                    },
+                    "denied_tools": {
+                        "description": "额外禁止的工具名",
+                        "type": "list",
+                        "default": [],
+                        "hint": "在基础范围与额外放行之上强制排除，优先级最高，命中即不暴露给模型。"
+                    },
+                    "expose_send_tool": {
+                        "description": "挂载代理发送工具",
+                        "type": "bool",
+                        "default": true,
+                        "hint": "挂载后模型通过该工具提交消息，由插件统一投递。关闭则模型只能输出过程说明，不会产生投递内容。"
+                    },
+                    "max_steps": {
+                        "description": "最大循环步数",
+                        "type": "int",
+                        "default": 8,
+                        "hint": "达到上限后框架会摘掉工具并强制收尾。",
+                        "slider": {
+                            "min": 1,
+                            "max": 30,
+                            "step": 1
+                        }
+                    },
+                    "tool_call_timeout": {
+                        "description": "单次工具调用超时（秒）",
+                        "type": "int",
+                        "default": 60,
+                        "slider": {
+                            "min": 5,
+                            "max": 600,
+                            "step": 5
+                        }
+                    },
+                    "total_budget_seconds": {
+                        "description": "整轮工具循环预算（秒）",
+                        "type": "int",
+                        "default": 600,
+                        "hint": "超出后按已收集内容收敛，避免整轮调用无限膨胀。",
+                        "slider": {
+                            "min": 30,
+                            "max": 3600,
+                            "step": 10
+                        }
+                    },
+                    "archive_tool_trace": {
+                        "description": "记录工具调用轨迹",
+                        "type": "bool",
+                        "default": true,
+                        "hint": "开启后轨迹会随生成结果保留，供面板与遥测排查；不影响对话历史存档内容。"
+                    }
+                }
+            },
             "rich_media_settings": {
                 "description": "🖼️ 富媒体发送设置",
                 "type": "object",
