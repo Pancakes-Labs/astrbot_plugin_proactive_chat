@@ -33,8 +33,13 @@ class LlmOutcome:
     media_counts: dict[str, int] = field(default_factory=dict)
     # 本轮实际使用的用户提示词（钩子处理后的最终形态）。
     final_user_prompt: str = ""
-    # 工具调用轨迹（默认空，链式工具调用功能接入后填充）。
+    # 工具调用轨迹（由链式工具调用产出，未开启时为空）。
     tool_calls: list[ToolCallRecord] = field(default_factory=list)
+    # 是否由链式工具调用产出。下游据此关闭 DSML 载荷还原：
+    # 工具产出的正文已经是干净文本，再还原会与真实发送内容重复。
+    from_tool_loop: bool = False
+    # 工具循环实际执行轮数；单轮生成时为 0。
+    tool_rounds: int = 0
     # 本轮实际调用成功的 Provider 标识（由调用链回填，非二次查询）。
     provider_id: str = ""
     # 本轮实际使用的模型名；走 Provider 默认模型时为空。

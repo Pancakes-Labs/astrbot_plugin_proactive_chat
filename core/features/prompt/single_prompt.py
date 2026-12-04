@@ -40,6 +40,11 @@ class DeliberateStage(BaseStage):
 
     async def handle(self, ctx) -> StageResult:
         """调用 LLM 生成回复，并把结果封装为 ctx.outcome。"""
+        # 前序 DELIBERATE 阶段（如链式工具调用）已产出时不再重复生成。
+        if ctx.outcome is not None:
+            logger.debug("[主动消息] 本轮已有生成结果，跳过单轮生成喵。")
+            return StageResult.CONTINUE
+
         plugin = self.orchestrator.plugin
         session_id = ctx.session_id
         session_config = plugin.config_service.get_session_config(session_id) or {}
