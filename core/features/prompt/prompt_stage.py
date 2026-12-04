@@ -46,6 +46,7 @@ from ...domain.prompt_templates import (
     resolve_active_template,
     session_type_of,
 )
+from ...domain.tool_policy import ToolPolicy
 from ...pipeline.stage_protocol import BaseStage
 
 
@@ -112,12 +113,18 @@ class PromptStage(BaseStage):
         if format_mode != OUTPUT_FORMAT_CUSTOM:
             custom_style = ""
 
+        # 工具条款与运行时一致
+        tool_enabled = ToolPolicy.from_session_config(session_config).enabled
+
         ctx.prompts.remove_by_source(self.name)
         ctx.prompts.remove_extras_by_source(self.name)
 
         # ---- 前置契约 ----
         head_layers, tail_layers = build_prompt_layers(
-            session_type, source_mode, custom_style=custom_style
+            session_type,
+            source_mode,
+            custom_style=custom_style,
+            tool_enabled=tool_enabled,
         )
         self._append_layers(ctx, head_layers)
 
@@ -133,6 +140,13 @@ class PromptStage(BaseStage):
             item for item in tail_layers if item.get("source", "").endswith(":style")
         ]
         self._append_layers(ctx, style_layers)
+
+        # ---- 工具使用（用户模板之前）----
+        # 紧邻模板，让"必须用工具交付"这条规则贴近生成点。
+        tool_layers = [
+            item for item in tail_layers if item.get("source", "").endswith(":tool")
+        ]
+        self._append_layers(ctx, tool_layers)
 
         # ---- 用户模板（[最终指令]）----
         raw_template_text = self._append_template(

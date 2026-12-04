@@ -32,6 +32,7 @@ from ..domain.prompt_templates import (
     session_type_of,
 )
 from ..domain.tool_markup_cleaner import clean_llm_text
+from ..domain.tool_policy import ToolPolicy
 from .model_router import RETRY_BACKOFF_SECONDS, ModelCandidate, ModelRouter
 
 try:  # pragma: no cover - 取决于 AstrBot 版本
@@ -247,15 +248,17 @@ class LlmService:
             format_mode, custom_style = get_output_format(session_config)
             if format_mode != OUTPUT_FORMAT_CUSTOM:
                 custom_style = ""
+            tool_enabled = ToolPolicy.from_session_config(session_config).enabled
             head_layers, tail_layers = prompt_contract.build_prompt_layers(
                 session_type,
                 str(context_settings.get("source_mode") or ""),
                 custom_style=custom_style,
+                tool_enabled=tool_enabled,
             )
             head_text = "\n\n".join(
                 str(item.get("text") or "") for item in head_layers if item.get("text")
             )
-            # 顺序必须与 PROMPT 阶段一致：场景 -> 风格 -> 用户模板 -> 安全。
+            # 顺序必须与 PROMPT 阶段一致：场景 -> 风格 -> 工具 -> 用户模板 -> 安全。
             # 用 source 后缀分流，避免两处各写一份顺序导致漂移。
             scene_text = "\n\n".join(
                 str(item.get("text") or "")
@@ -266,6 +269,11 @@ class LlmService:
                 str(item.get("text") or "")
                 for item in tail_layers
                 if item.get("source", "").endswith(":style") and item.get("text")
+            )
+            tool_text = "\n\n".join(
+                str(item.get("text") or "")
+                for item in tail_layers
+                if item.get("source", "").endswith(":tool") and item.get("text")
             )
             safety_text = "\n\n".join(
                 str(item.get("text") or "")
@@ -279,6 +287,7 @@ class LlmService:
                     head_text,
                     scene_text,
                     style_text,
+                    tool_text,
                     instruction_text,
                     safety_text,
                 )

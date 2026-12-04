@@ -52,6 +52,7 @@ from ..domain.prompt_templates import (
     pick_template_index,
     resolve_active_template,
 )
+from ..domain.tool_policy import ToolPolicy
 
 # 预览/预演默认使用的未回复次数与流水条数。
 PREVIEW_DEFAULT_UNANSWERED = 0
@@ -368,8 +369,13 @@ class PromptAdminService:
         if capabilities.get(CAP_PLATFORM_HISTORY):
             values[PLACEHOLDER_PLATFORM_HISTORY_LAST_TIME] = "未知"
 
+        # 预览与运行期同源
+        tool_enabled = ToolPolicy.from_session_config(section).enabled
         head_layers, tail_layers = build_prompt_layers(
-            session_type, source_mode, custom_style=custom_style
+            session_type,
+            source_mode,
+            custom_style=custom_style,
+            tool_enabled=tool_enabled,
         )
 
         sections: list[dict[str, Any]] = []
@@ -382,7 +388,11 @@ class PromptAdminService:
                     "text": str(layer.get("text") or ""),
                 }
             )
-        for suffix, label in ((":scene", "会话场景"), (":style", "输出风格")):
+        for suffix, label in (
+            (":scene", "会话场景"),
+            (":style", "输出风格"),
+            (":tool", "工具使用"),
+        ):
             for layer in tail_layers:
                 if not str(layer.get("source", "")).endswith(suffix):
                     continue
