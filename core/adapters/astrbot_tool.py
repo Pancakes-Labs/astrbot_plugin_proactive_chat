@@ -422,6 +422,9 @@ class AgentRunProbe:
         # 按工具名排队尚未回填结果的记录：同名工具并发调用时按 FIFO 配对，
         # 避免结果被写到更早的一次调用上。
         self._open_records: dict[str, list] = {}
+        # 当前正在执行的工具数：>0 表示模型请求已结束、正在跑工具。
+        # 单次请求看门狗据此暂停，避免把工具执行时间算进模型等待。
+        self.running_tools = 0
 
     async def on_agent_begin(self, run_context: Any) -> None:
         return None
@@ -429,6 +432,7 @@ class AgentRunProbe:
     async def on_tool_start(
         self, run_context: Any, tool: FunctionTool, tool_args: dict | None
     ) -> None:
+        self.running_tools += 1
         record = self._collector.begin_call(tool.name, tool_args)
         self._open_records.setdefault(tool.name, []).append(record)
 
@@ -441,6 +445,8 @@ class AgentRunProbe:
     ) -> None:
         # 轨迹记录以 on_tool_start 为准，这里只回填结果。
         # 同名工具并发且完成顺序与启动顺序不一致时，优先按参数精确配对。
+        if self.running_tools > 0:
+            self.running_tools -= 1
         pending = self._open_records.get(tool.name) or []
         summary = _summarize_result(tool_result)
         if pending:
@@ -734,6 +740,9 @@ def finalize_tool_set(
 class AgentRunResult:
     """一次工具循环的执行结果。"""
 
+    aborted: bool = False
+    """是否被 request_stop 中止（超时 / 预算）。中止时 final 是合成提示，不可投递。"""
+
     final_response: LLMResponse | None = None
     """Runner 产出的最终响应，可能为 None（未产出或中断）。"""
 
@@ -829,6 +838,9 @@ async def run_tool_loop(
             model=model,
         )
 
+        # 先记下本轮挂载的代理发送工具实例：钩子后的复校验只认这一个。
+        expected_emit_tool = _find_emit_tool(tool_set)
+
         # 与单轮生成对齐：请求前置钩子必须在 reset 之前派发，
         # reset 会把 request 的内容固化进 run_context，之后改就来不及了。
         stopped = await _dispatch_request_hooks(plugin, event, request, prompt)
@@ -837,7 +849,9 @@ async def run_tool_loop(
             return AgentRunResult(event_stopped=True)
 
         # 钩子可能往 func_tool 注入额外工具，按本轮策略复校验一次。
-        request.func_tool = _revalidate_tool_set(request.func_tool, policy)
+        request.func_tool = _revalidate_tool_set(
+            request.func_tool, policy, expected_emit_tool
+        )
         # 记录钩子处理后真正发给模型的提示词，供归档与排查使用。
         actual_prompt = (
             request.prompt
@@ -866,14 +880,15 @@ async def run_tool_loop(
             read_tool=read_tool,
         )
 
-        # 单次请求超时交给框架的 request_max_retries 之外的另一道上界
-        # 在整体消费时按单轮步进计时，配合外层硬超时兜底。
+        # 单次请求超时由看门狗在模型等待期间独立计时，工具执行期暂停；
+        # 整轮预算仍由步进消费后置检查，外层另有硬超时兜底。
         budget_exceeded = await _consume_steps(
             runner,
             policy,
             collector,
             total_budget_seconds,
             request_timeout_seconds,
+            probe,
         )
     except Exception as e:  # noqa: BLE001 - 装配与循环异常统一交上层归因
         logger.error(f"[主动消息] 工具循环执行失败喵: {type(e).__name__}: {e}")
@@ -884,6 +899,9 @@ async def run_tool_loop(
 
     final = runner.get_final_llm_resp() or probe.final_response
     max_steps_reached = not runner.done()
+    aborted = bool(budget_exceeded) or _runner_aborted(runner)
+    if aborted:
+        final = None
     # 达到上限后框架会摘掉工具再跑一步强制收尾，这一步也会产出 agent_stats；
     # 它不属于“模型主动使用工具”的轮次，因此上限为配置步数。
     if max_steps_reached and collector.rounds > policy.max_steps:
@@ -905,6 +923,7 @@ async def run_tool_loop(
             event_stopped=True,
             effective_provider=getattr(runner, "provider", None),
             actual_prompt=actual_prompt,
+            aborted=aborted,
         )
     # 审查插件可能改写或清空真实投递内容，必须回写，否则改写无效。
     if has_delivery and not _sync_reviewed_components(review_response, collector):
@@ -917,6 +936,7 @@ async def run_tool_loop(
             event_stopped=True,
             effective_provider=getattr(runner, "provider", None),
             actual_prompt=actual_prompt,
+            aborted=aborted,
         )
 
     return AgentRunResult(
@@ -927,6 +947,7 @@ async def run_tool_loop(
         # Runner 内部发生回退时会替换 self.provider，据此拿到实际生效者。
         effective_provider=getattr(runner, "provider", None),
         actual_prompt=actual_prompt,
+        aborted=aborted,
     )
 
 
@@ -936,14 +957,17 @@ async def _consume_steps(
     collector: EmitCollector,
     total_budget_seconds: float | None,
     request_timeout_seconds: float | None = None,
+    probe: AgentRunProbe | None = None,
 ) -> bool:
-    """消费 Runner 的步进输出，返回是否因预算触发中止。
+    """消费 Runner 的步进输出，返回是否因预算或单次请求超时触发中止。
 
     预算在每次 yield 之后检查并调用 request_stop()，让框架走
     _finalize_aborted_step 的收尾路径（补一条中断消息、正常 DONE），
     而不是由外层直接 cancel 协程。外层仍保留硬超时兜底。
 
-    request_timeout_seconds 额外约束单次模型往返。"""
+    request_timeout_seconds 只约束模型等待这一段：探针记录当前是否
+    正在执行工具，看门狗据此暂停，避免把工具耗时算进下一次模型请求。
+    """
     budget = float(total_budget_seconds or 0)
     deadline = None
     if budget > 0:
@@ -957,15 +981,18 @@ async def _consume_steps(
     )
 
     budget_exceeded = False
-    watchdog = _RequestWatchdog(runner, per_request_timeout)
+    watchdog = _RequestWatchdog(
+        runner,
+        per_request_timeout,
+        probe=probe,
+    )
     watchdog.start()
     try:
         async for response in runner.step_until_done(policy.max_steps):
             # 只有 agent_stats 标记一次完整的模型往返。
             if getattr(response, "type", "") == "agent_stats":
                 collector.rounds += 1
-                # 一次往返完成，重新计时下一次请求。
-                watchdog.reset()
+                watchdog.resume()
 
             if watchdog.expired:
                 budget_exceeded = True
@@ -997,11 +1024,18 @@ async def _consume_steps(
 class _RequestWatchdog:
     """单次模型请求的超时看门狗。"""
 
-    def __init__(self, runner: Any, timeout_seconds: float) -> None:
+    POLL_INTERVAL_SECONDS = 0.5
+
+    def __init__(
+        self,
+        runner: Any,
+        timeout_seconds: float,
+        probe: AgentRunProbe | None = None,
+    ) -> None:
         self._runner = runner
         self._timeout = float(timeout_seconds or 0)
+        self._probe = probe
         self._task: asyncio.Task | None = None
-        self._reset = asyncio.Event()
         self.expired = False
 
     def start(self) -> None:
@@ -1012,9 +1046,9 @@ class _RequestWatchdog:
         except RuntimeError:  # pragma: no cover - 无事件循环的极端场景
             self._task = None
 
-    def reset(self) -> None:
-        if self._task is not None:
-            self._reset.set()
+    def resume(self) -> None:
+        """模型往返完成：清掉残留的过期标记，从零开始计下一次等待。"""
+        self.expired = False
 
     async def stop(self) -> None:
         task = self._task
@@ -1027,20 +1061,41 @@ class _RequestWatchdog:
         except (asyncio.CancelledError, Exception):  # noqa: BLE001
             pass
 
+    def _tools_running(self) -> bool:
+        if self._probe is None:
+            return False
+        return int(getattr(self._probe, "running_tools", 0) or 0) > 0
+
     async def _run(self) -> None:
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + self._timeout
         while True:
-            self._reset.clear()
-            try:
-                await asyncio.wait_for(self._reset.wait(), timeout=self._timeout)
+            await asyncio.sleep(self.POLL_INTERVAL_SECONDS)
+            if self._tools_running():
+                # 工具执行期：顺延截止时间，不计入模型等待。
+                deadline = loop.time() + self._timeout
                 continue
-            except asyncio.TimeoutError:
-                pass
+            if loop.time() < deadline:
+                continue
             self.expired = True
             try:
                 self._runner.request_stop()
             except Exception:  # noqa: BLE001 - 停止失败不应影响收尾
                 pass
             return
+
+
+def _runner_aborted(runner: Any) -> bool:
+    """判断 Runner 是否被 request_stop 中止（框架提供 was_aborted 时）。"""
+    if runner is None:
+        return False
+    probe = getattr(runner, "was_aborted", None)
+    if not callable(probe):
+        return False
+    try:
+        return bool(probe())
+    except Exception:  # noqa: BLE001
+        return False
 
 
 class _ModelOverrideProvider:
@@ -1126,7 +1181,27 @@ def _sync_reviewed_components(response: Any, collector: EmitCollector) -> bool:
     return bool(collector.components)
 
 
-def _revalidate_tool_set(tool_set: Any, policy: ToolPolicy) -> Any:
+def _find_emit_tool(tool_set: Any) -> Any:
+    """取本插件本轮挂载的代理发送工具实例；不存在时返回 None。"""
+    if tool_set is None or not TOOL_LOOP_SUPPORTED:
+        return None
+    try:
+        names = list(tool_set.names())
+    except Exception:  # noqa: BLE001
+        return None
+    for name in names:
+        try:
+            tool = tool_set.get_tool(name)
+        except Exception:  # noqa: BLE001
+            continue
+        if isinstance(tool, ProactiveEmitTool):
+            return tool
+    return None
+
+
+def _revalidate_tool_set(
+    tool_set: Any, policy: ToolPolicy, expected_emit_tool: Any = None
+) -> Any:
     """按本轮策略重新校验工具集，剔除钩子注入的不合规工具。"""
     if tool_set is None or not TOOL_LOOP_SUPPORTED:
         return tool_set
@@ -1143,9 +1218,8 @@ def _revalidate_tool_set(tool_set: Any, policy: ToolPolicy) -> Any:
         if tool is None:
             continue
         if isinstance(tool, ProactiveEmitTool):
-            # 代理发送工具只允许本插件挂载的那一个实例；
-            # 关闭代理发送时连它一并拒绝。
-            if policy.exposes_send_tool:
+            # 只放行本轮挂载的实例；关闭代理发送或实例不匹配时拒绝。
+            if policy.exposes_send_tool and tool is expected_emit_tool:
                 kept.append(tool)
             else:
                 denied.append(name)
