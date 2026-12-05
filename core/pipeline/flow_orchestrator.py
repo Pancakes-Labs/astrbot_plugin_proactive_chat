@@ -328,6 +328,9 @@ class FlowOrchestrator:
                 logger.error(f"[主动消息] 存档对话历史失败喵: {e}")
                 logger.warning("[主动消息] 对话存档失败喵，但会继续执行后续步骤喵。")
 
+        # 工具轨迹在锁外记录，避免把额外 IO 塞进临界区。
+        self._log_tool_trace(ctx)
+
         normalized_session_id = plugin.session_service.normalize_session_id(session_id)
         parsed = plugin.session_service.parse_session_id(normalized_session_id)
         is_private_session = bool(parsed) and is_friend_type(parsed[1])
@@ -538,6 +541,39 @@ class FlowOrchestrator:
                 last_error = retry_error
 
         raise last_error
+
+    def _log_tool_trace(self, ctx: ProactiveContext) -> None:
+        """记录本轮工具调用轨迹，并上报结构性指标。"""
+        outcome = ctx.outcome
+        if outcome is None:
+            return
+        tool_calls = list(getattr(outcome, "tool_calls", None) or [])
+        if not tool_calls:
+            return
+        names = [str(getattr(record, "name", "") or "-") for record in tool_calls]
+        logger.info(
+            f"[主动消息] 本轮工具调用 {len(tool_calls)} 次，"
+            f"共 {getattr(outcome, 'tool_rounds', 0)} 轮，"
+            f"调用序列 {names}喵。"
+        )
+        plugin = self.plugin
+        if not (plugin.telemetry and plugin.telemetry.enabled):
+            return
+        # 只上报计数，不上报工具名：工具名可能含用户自定义的业务含义。
+        plugin._track_task(
+            asyncio.create_task(
+                plugin.telemetry.track_feature(
+                    "llm_tool_trace",
+                    {
+                        "tool_call_count": len(tool_calls),
+                        "tool_rounds": int(getattr(outcome, "tool_rounds", 0) or 0),
+                        "result_filled": sum(
+                            1 for record in tool_calls if record.result is not None
+                        ),
+                    },
+                )
+            )
+        )
 
     @staticmethod
     def _merge_media_archive_text(

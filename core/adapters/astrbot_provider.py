@@ -112,8 +112,9 @@ def supported_provider_kwargs(provider: Any) -> tuple[set[str], bool] | None:
     return keyword_names, accepts_any
 
 
-# 主动消息链路不参与框架工具循环，模型若请求调用工具必须被明确拒绝一次，
+# 单轮生成链路不参与工具循环，模型若请求调用工具必须被明确拒绝一次，
 # 否则该轮响应既无文本也无消息链，会被上游判定为失败而静默丢弃。
+# 开启链式工具调用后不再走本路径，由 ToolLoopService 承接。
 TOOL_UNAVAILABLE_NOTICE = (
     "当前为主动消息场景，无法执行工具调用。请忽略工具请求，"
     "基于已有上下文直接使用纯文本作答，不要再次调用任何工具。"

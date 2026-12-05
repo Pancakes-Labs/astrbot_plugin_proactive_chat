@@ -600,9 +600,13 @@ class SenderService:
         )
 
         # 发送前最后一道防线：装饰钩子与外部调用方都可能绕过 DELIBERATE 的清洗。
-        text = clean_llm_text(text or "")
+        # 链式工具调用的产出已是干净正文，此时不再从 DSML 标记里还原载荷。
+        from_tool_loop = bool(getattr(outcome, "from_tool_loop", False))
+        text = clean_llm_text(text or "", extract_payload=not from_tool_loop)
         if initial_chain:
-            initial_chain = clean_chain_components(initial_chain)
+            initial_chain = clean_chain_components(
+                initial_chain, extract_payload=not from_tool_loop
+            )
 
         planner = self._planner()
         settings = planner.get_settings(session_config)
