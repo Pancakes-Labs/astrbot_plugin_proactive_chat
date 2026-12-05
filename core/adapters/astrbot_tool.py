@@ -907,8 +907,17 @@ async def run_tool_loop(
             actual_prompt=actual_prompt,
         )
     # 审查插件可能改写或清空真实投递内容，必须回写，否则改写无效。
-    if has_delivery:
-        _sync_reviewed_components(review_response, collector)
+    if has_delivery and not _sync_reviewed_components(review_response, collector):
+        # 钩子清空了待投递内容：视为抑制本轮投递。
+        logger.info("[主动消息] 响应钩子清空了投递内容，本轮按抑制处理喵。")
+        return AgentRunResult(
+            final_response=final,
+            max_steps_reached=max_steps_reached,
+            budget_exceeded=budget_exceeded,
+            event_stopped=True,
+            effective_provider=getattr(runner, "provider", None),
+            actual_prompt=actual_prompt,
+        )
 
     return AgentRunResult(
         final_response=final,
@@ -934,8 +943,7 @@ async def _consume_steps(
     _finalize_aborted_step 的收尾路径（补一条中断消息、正常 DONE），
     而不是由外层直接 cancel 协程。外层仍保留硬超时兜底。
 
-    request_timeout_seconds 额外约束单次模型往返。
-    """
+    request_timeout_seconds 额外约束单次模型往返。"""
     budget = float(total_budget_seconds or 0)
     deadline = None
     if budget > 0:
@@ -947,56 +955,92 @@ async def _consume_steps(
     per_request_timeout = float(request_timeout_seconds or 0) + (
         REQUEST_TIMEOUT_GRACE_SECONDS if request_timeout_seconds else 0
     )
-    request_deadline = None
-    if per_request_timeout > 0:
-        try:
-            request_deadline = asyncio.get_running_loop().time() + per_request_timeout
-        except RuntimeError:  # pragma: no cover
-            request_deadline = None
 
     budget_exceeded = False
-    async for response in runner.step_until_done(policy.max_steps):
-        # 一轮 step 会 yield 多个 AgentResponse（llm_result / tool_call /
-        # tool_call_result），只有 agent_stats 标记一次完整的模型往返，
-        # 用它计数才不会把轮数算成组件数。
-        if getattr(response, "type", "") == "agent_stats":
-            collector.rounds += 1
-            # 一次往返完成，重置单次请求计时。
-            if per_request_timeout > 0:
+    watchdog = _RequestWatchdog(runner, per_request_timeout)
+    watchdog.start()
+    try:
+        async for response in runner.step_until_done(policy.max_steps):
+            # 只有 agent_stats 标记一次完整的模型往返。
+            if getattr(response, "type", "") == "agent_stats":
+                collector.rounds += 1
+                # 一次往返完成，重新计时下一次请求。
+                watchdog.reset()
+
+            if watchdog.expired:
+                budget_exceeded = True
+
+            if deadline is not None and not budget_exceeded:
                 try:
-                    request_deadline = (
-                        asyncio.get_running_loop().time() + per_request_timeout
-                    )
+                    expired = asyncio.get_running_loop().time() >= deadline
                 except RuntimeError:  # pragma: no cover
-                    request_deadline = None
+                    expired = False
+                if expired:
+                    budget_exceeded = True
+                    runner.request_stop()
+                    logger.warning(
+                        f"[主动消息] 工具循环已超出 {budget:.0f} 秒预算，"
+                        "已请求优雅中止并按已收集内容收敛喵。"
+                    )
+    finally:
+        await watchdog.stop()
 
-        # 单次请求超时：请求本身没收尾就不能拖住整轮。
-        if request_deadline is not None and not budget_exceeded:
-            try:
-                request_expired = asyncio.get_running_loop().time() >= request_deadline
-            except RuntimeError:  # pragma: no cover
-                request_expired = False
-            if request_expired:
-                budget_exceeded = True
-                runner.request_stop()
-                logger.warning(
-                    f"[主动消息] 单次模型请求已超出 {per_request_timeout:.0f} 秒，"
-                    "已请求中止并按已收集内容收敛喵。"
-                )
-
-        if deadline is not None and not budget_exceeded:
-            try:
-                expired = asyncio.get_running_loop().time() >= deadline
-            except RuntimeError:  # pragma: no cover
-                expired = False
-            if expired:
-                budget_exceeded = True
-                runner.request_stop()
-                logger.warning(
-                    f"[主动消息] 工具循环已超出 {budget:.0f} 秒预算，"
-                    "已请求优雅中止并按已收集内容收敛喵。"
-                )
+    if watchdog.expired:
+        budget_exceeded = True
+        logger.warning(
+            f"[主动消息] 单次模型请求已超出 {per_request_timeout:.0f} 秒，"
+            "已请求中止并按已收集内容收敛喵。"
+        )
     return budget_exceeded
+
+
+class _RequestWatchdog:
+    """单次模型请求的超时看门狗。"""
+
+    def __init__(self, runner: Any, timeout_seconds: float) -> None:
+        self._runner = runner
+        self._timeout = float(timeout_seconds or 0)
+        self._task: asyncio.Task | None = None
+        self._reset = asyncio.Event()
+        self.expired = False
+
+    def start(self) -> None:
+        if self._timeout <= 0:
+            return
+        try:
+            self._task = asyncio.create_task(self._run())
+        except RuntimeError:  # pragma: no cover - 无事件循环的极端场景
+            self._task = None
+
+    def reset(self) -> None:
+        if self._task is not None:
+            self._reset.set()
+
+    async def stop(self) -> None:
+        task = self._task
+        self._task = None
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):  # noqa: BLE001
+            pass
+
+    async def _run(self) -> None:
+        while True:
+            self._reset.clear()
+            try:
+                await asyncio.wait_for(self._reset.wait(), timeout=self._timeout)
+                continue
+            except asyncio.TimeoutError:
+                pass
+            self.expired = True
+            try:
+                self._runner.request_stop()
+            except Exception:  # noqa: BLE001 - 停止失败不应影响收尾
+                pass
+            return
 
 
 class _ModelOverrideProvider:
@@ -1066,14 +1110,20 @@ def _resolve_fallback_providers(fallback_providers: Any, primary: Any = None) ->
     return resolved
 
 
-def _sync_reviewed_components(response: Any, collector: EmitCollector) -> None:
-    """把响应钩子改写后的消息链回写到收集器。"""
+def _sync_reviewed_components(response: Any, collector: EmitCollector) -> bool:
+    """把响应钩子改写后的消息链回写到收集器。
+
+    Returns:
+        回写后是否仍有可投递内容。False 表示钩子清空了内容，调用方应按
+        抑制本轮处理，避免回退成原始正文或触发工具重跑。
+    """
     if response is None:
-        return
+        return bool(getattr(collector, "components", None))
     chain_obj = getattr(response, "result_chain", None)
     chain = getattr(chain_obj, "chain", None) if chain_obj is not None else None
     if isinstance(chain, list):
         collector.components = list(chain)
+    return bool(collector.components)
 
 
 def _revalidate_tool_set(tool_set: Any, policy: ToolPolicy) -> Any:
@@ -1082,24 +1132,37 @@ def _revalidate_tool_set(tool_set: Any, policy: ToolPolicy) -> Any:
         return tool_set
     try:
         names = list(tool_set.names())
+        tools = [tool_set.get_tool(name) for name in names]
     except Exception:  # noqa: BLE001 - 无法枚举时保守放行原集合
         return tool_set
 
     allowed = set(policy.select(names))
-    denied = [name for name in names if name not in allowed]
+    kept: list = []
+    denied: list[str] = []
+    for name, tool in zip(names, tools):
+        if tool is None:
+            continue
+        if isinstance(tool, ProactiveEmitTool):
+            # 代理发送工具只允许本插件挂载的那一个实例；
+            # 关闭代理发送时连它一并拒绝。
+            if policy.exposes_send_tool:
+                kept.append(tool)
+            else:
+                denied.append(name)
+            continue
+        if name in allowed:
+            kept.append(tool)
+        else:
+            denied.append(name)
+
     if not denied:
         return tool_set
     logger.warning(
         "[主动消息] 请求钩子注入了策略外工具，已剔除喵: " + "、".join(denied)
     )
     filtered = ToolSet()
-    for name in allowed:
-        try:
-            tool = tool_set.get_tool(name)
-        except Exception:  # noqa: BLE001
-            tool = None
-        if tool is not None:
-            filtered.add_tool(tool)
+    for tool in kept:
+        filtered.add_tool(tool)
     return filtered
 
 
