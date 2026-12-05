@@ -198,6 +198,31 @@ class ToolLoopService:
                     expose_send_tool=policy.exposes_send_tool,
                 )
 
+            # 被 request_stop 中止的轮次：不投递；只收敛真正已收集的组件，空则交上层兜底。
+            if result is not None and result.aborted:
+                logger.warning(
+                    "[主动消息] 工具循环被中止，丢弃合成提示并按已收集内容收敛喵。"
+                )
+                outcome = self._finalize(
+                    policy,
+                    collector,
+                    None,
+                    failures,
+                    primary_candidate,
+                    timed_out=timed_out,
+                    expose_send_tool=policy.exposes_send_tool,
+                )
+                if outcome is None:
+                    self._fill_trace(
+                        trace,
+                        primary,
+                        0,
+                        failures,
+                        candidate=primary_candidate,
+                        error="aborted_without_output",
+                    )
+                return outcome
+
             # 计划内错误（钩子终止 / 装配失败 / 预算耗尽）：只收敛已收集内容，
             # 不再重试整轮。注意空串表示“无错误”，必须显式判定非空。
             if planned_error:
