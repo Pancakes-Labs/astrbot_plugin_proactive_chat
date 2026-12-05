@@ -16,6 +16,7 @@ from pydantic.dataclasses import dataclass as pydantic_dataclass
 
 from astrbot.api import logger
 from astrbot.core.message import components as Comp
+from astrbot.core.message.message_event_result import MessageChain
 from astrbot.core.provider.entities import LLMResponse
 
 # 媒体白名单依赖的路径 API 按可用性探测，缺失时只降级白名单范围。
@@ -93,6 +94,9 @@ DEFAULT_COMPUTER_USE_RUNTIME = "local"
 OVERFLOW_DIR_NAME = "proactive_tool_overflow"
 # 框架文件读取工具名，供溢出后回读使用。
 FILE_READ_TOOL_NAME = "astrbot_file_read_tool"
+
+# 单次模型请求超时在配置值之上追加的宽限，覆盖框架内部开销。
+REQUEST_TIMEOUT_GRACE_SECONDS = 15.0
 
 # 模型回传的组件类型 -> AstrBot 消息组件构造方式。
 # 仅覆盖插件投递链能安全处理的类型，其余类型直接拒绝，避免把
@@ -315,7 +319,12 @@ def _build_one(Comp: Any, kind: str, item: dict) -> Any:
     if kind == "file":
         if not path and not url:
             return None
-        name = text or (path.rsplit("/", 1)[-1] if path else url.rsplit("/", 1)[-1])
+        # 优先用模型显式给出的显示名，缺失时才回退到路径/URL 的末段文件名。
+        name = (
+            str(item.get("name") or "").strip()
+            or text
+            or (path.rsplit("/", 1)[-1] if path else url.rsplit("/", 1)[-1])
+        )
         if path:
             return Comp.File(name=name or "file", file=path)
         return Comp.File(name=name or "file", url=url)
@@ -431,13 +440,20 @@ class AgentRunProbe:
         tool_result: Any,
     ) -> None:
         # 轨迹记录以 on_tool_start 为准，这里只回填结果。
+        # 同名工具并发且完成顺序与启动顺序不一致时，优先按参数精确配对。
         pending = self._open_records.get(tool.name) or []
         summary = _summarize_result(tool_result)
-        while pending:
-            record = pending.pop(0)
-            if record.result is None:
-                record.result = summary
-                return
+        if pending:
+            target = None
+            for record in pending:
+                if record.result is None and record.arguments == tool_args:
+                    target = record
+                    break
+            if target is None:
+                target = next((r for r in pending if r.result is None), pending[0])
+            pending.remove(target)
+            target.result = summary
+            return
         # 找不到配对记录（钩子缺失或顺序异常）：追加一条以免丢掉这次调用。
         self._collector.begin_call(tool.name, tool_args).result = summary
 
@@ -470,16 +486,19 @@ def _global_config(plugin: Any, session_id: str) -> dict:
     if context is None:
         return {}
     try:
-        config = dict(context.get_config(umo=session_id) or {})
+        raw = context.get_config(umo=session_id) or {}
     except Exception:  # noqa: BLE001 - 配置读取失败按未配置处理
         logger.debug("[主动消息] 读取全局配置失败，工具配置门控按不满足处理喵。")
         return {}
 
+    # 只复制顶层与需要补默认值的嵌套段。
+    config = dict(raw)
     provider_settings = config.get("provider_settings")
-    if not isinstance(provider_settings, dict):
-        provider_settings = {}
-        config["provider_settings"] = provider_settings
+    provider_settings = (
+        dict(provider_settings) if isinstance(provider_settings, dict) else {}
+    )
     provider_settings.setdefault("computer_use_runtime", DEFAULT_COMPUTER_USE_RUNTIME)
+    config["provider_settings"] = provider_settings
     return config
 
 
@@ -544,6 +563,10 @@ def _builtin_tool_names(policy: ToolPolicy, config: dict) -> list[str]:
     """
     if policy.mode == MODE_READONLY:
         candidates = sorted(READONLY_TOOLS)
+        # readonly 下显式登记的内置工具也要进入候选。
+        for extra in policy.allowed_tools:
+            if extra and extra not in candidates:
+                candidates.append(extra)
     elif policy.mode == MODE_ALL:
         candidates = _all_builtin_names()
     elif policy.mode == MODE_ALLOWLIST:
@@ -551,15 +574,14 @@ def _builtin_tool_names(policy: ToolPolicy, config: dict) -> list[str]:
     else:
         return []
 
-    allowed = set(policy.allowed_tools)
     names: list[str] = []
     for name in candidates:
         if not name or name == PROXY_SEND_TOOL_NAME:
             continue
         if name in names:
             continue
-        # 危险工具仅允许用户显式登记，与 ToolPolicy._accept 保持一致。
-        if is_dangerous(name) and name not in allowed:
+        # 危险工具任何模式都不放开，与 ToolPolicy._accept 保持一致。
+        if is_dangerous(name):
             continue
         if not _builtin_tool_enabled(name, config):
             continue
@@ -625,8 +647,14 @@ def build_tool_set(
     for name in selected:
         # 优先取权限包装版本：非内置工具的 tool_permissions 由框架代理执行，
         # 直接拿原始工具会绕过 WebUI 里配置的 admin 级权限。
-        tool = guarded.get(name)
+        tool = guarded.get(name) if guarded is not None else None
         if tool is None:
+            if guarded is None and name not in _builtin_name_set():
+                # 权限包装表不可用时，默认拒绝而不是回退原始工具。
+                logger.warning(
+                    f"[主动消息] 权限包装不可用，已拒绝暴露受保护工具 {name} 喵。"
+                )
+                continue
             try:
                 # get_func 会退回内置工具，内置工具本身不带权限包装。
                 tool = llm_tools.get_func(name)
@@ -641,24 +669,38 @@ def build_tool_set(
     return (tool_set if resolved else None), resolved
 
 
-def _guarded_tools(llm_tools: Any) -> dict:
-    """取框架包装过权限的工具表，失败时退回空表。
+def _guarded_tools(llm_tools: Any) -> dict | None:
+    """取框架包装过权限的工具表；不可用时返回 None。
 
     get_full_tool_set() 会把非内置工具包进 _PermissionGuardedTool，
     从而让每次调用都走 tool_permissions 校验；内置工具不在此表中，
     由调用方回退到 get_func()。
+
+    返回 None 表示权限包装不可用，与没有可包装工具的空表区分开：
+    调用方据此对非内置工具默认拒绝。
     """
     try:
         full_set = llm_tools.get_full_tool_set()
-    except Exception as e:  # noqa: BLE001 - 权限包装不可用时退回原始工具
-        logger.debug(f"[主动消息] 获取权限包装工具集失败，退回原始工具喵: {e}")
-        return {}
+    except Exception as e:  # noqa: BLE001 - 权限包装不可用需要显式区分
+        logger.debug(f"[主动消息] 获取权限包装工具集失败喵: {e}")
+        return None
     if full_set is None:
-        return {}
+        return None
     try:
         return {tool.name: tool for tool in full_set}
     except Exception:  # noqa: BLE001 - 工具集不可迭代
-        return {}
+        return None
+
+
+_BUILTIN_NAME_CACHE: frozenset[str] | None = None
+
+
+def _builtin_name_set() -> frozenset[str]:
+    """缓存内置工具名集合，供权限包装缺失时区分内置工具与插件工具。"""
+    global _BUILTIN_NAME_CACHE
+    if _BUILTIN_NAME_CACHE is None:
+        _BUILTIN_NAME_CACHE = frozenset(_all_builtin_names()) | READONLY_TOOLS
+    return _BUILTIN_NAME_CACHE
 
 
 def finalize_tool_set(
@@ -710,6 +752,9 @@ class AgentRunResult:
     effective_provider: Any = None
     """循环结束时实际生效的 Provider（回退发生时与入参不同）。"""
 
+    actual_prompt: str = ""
+    """钩子处理后真正发给模型的用户提示词；为空时由调用方回落到原提示词。"""
+
     @property
     def completion_text(self) -> str:
         """最终响应的纯文本，读不到时返回空串。"""
@@ -746,6 +791,7 @@ async def run_tool_loop(
     conversation: Any = None,
     overflow_dir: str | None = None,
     total_budget_seconds: float | None = None,
+    request_timeout_seconds: float | None = None,
 ) -> AgentRunResult:
     """装配并执行一次链式工具调用循环。
 
@@ -770,6 +816,7 @@ async def run_tool_loop(
         # 只传工具名又会让模型去调用一个本轮不存在的工具。两种情况都说明
         # 白名单里没有文件读取工具，这里显式告警，便于排查配置。
         logger.info("[主动消息] 本轮未暴露文件读取工具，超大工具结果不会被截断落盘喵。")
+    resolved_fallbacks = _resolve_fallback_providers(fallback_providers, provider)
     try:
         request = ProviderRequest(
             prompt=prompt,
@@ -789,6 +836,15 @@ async def run_tool_loop(
             logger.info("[主动消息] LLM 前置钩子终止了工具循环请求喵。")
             return AgentRunResult(event_stopped=True)
 
+        # 钩子可能往 func_tool 注入额外工具，按本轮策略复校验一次。
+        request.func_tool = _revalidate_tool_set(request.func_tool, policy)
+        # 记录钩子处理后真正发给模型的提示词，供归档与排查使用。
+        actual_prompt = (
+            request.prompt
+            if isinstance(request.prompt, str) and request.prompt.strip()
+            else prompt
+        )
+
         # 直接复用插件已有的伪事件，不动其 is_admin / role 语义：
         # 主动消息没有真实用户，工具鉴权按身份最小化处理。
         agent_context = AstrAgentContext(context=plugin.context, event=event)
@@ -805,13 +861,19 @@ async def run_tool_loop(
             agent_hooks=probe,
             streaming=policy.streaming,
             tool_schema_mode="full",
-            fallback_providers=list(fallback_providers or []),
+            fallback_providers=resolved_fallbacks,
             tool_result_overflow_dir=overflow_dir,
             read_tool=read_tool,
         )
 
+        # 单次请求超时交给框架的 request_max_retries 之外的另一道上界
+        # 在整体消费时按单轮步进计时，配合外层硬超时兜底。
         budget_exceeded = await _consume_steps(
-            runner, policy, collector, total_budget_seconds
+            runner,
+            policy,
+            collector,
+            total_budget_seconds,
+            request_timeout_seconds,
         )
     except Exception as e:  # noqa: BLE001 - 装配与循环异常统一交上层归因
         logger.error(f"[主动消息] 工具循环执行失败喵: {type(e).__name__}: {e}")
@@ -829,7 +891,12 @@ async def run_tool_loop(
 
     # 与单轮生成对齐：响应后置钩子同样需要派发，否则内容审查 /
     # 流式改写类插件在工具循环路径下完全失效。
-    if final is not None and not await _dispatch_response_hooks(plugin, event, final):
+    # 审查对象是真正要投递的内容（collector 收集的组件）。
+    has_delivery = bool(getattr(collector, "components", None))
+    review_response = _build_review_response(final, collector)
+    if review_response is not None and not await _dispatch_response_hooks(
+        plugin, event, review_response
+    ):
         logger.info("[主动消息] LLM 后置钩子终止了事件传播，丢弃本轮工具循环结果喵。")
         return AgentRunResult(
             final_response=final,
@@ -837,7 +904,11 @@ async def run_tool_loop(
             budget_exceeded=budget_exceeded,
             event_stopped=True,
             effective_provider=getattr(runner, "provider", None),
+            actual_prompt=actual_prompt,
         )
+    # 审查插件可能改写或清空真实投递内容，必须回写，否则改写无效。
+    if has_delivery:
+        _sync_reviewed_components(review_response, collector)
 
     return AgentRunResult(
         final_response=final,
@@ -846,6 +917,7 @@ async def run_tool_loop(
         budget_exceeded=budget_exceeded,
         # Runner 内部发生回退时会替换 self.provider，据此拿到实际生效者。
         effective_provider=getattr(runner, "provider", None),
+        actual_prompt=actual_prompt,
     )
 
 
@@ -854,12 +926,15 @@ async def _consume_steps(
     policy: ToolPolicy,
     collector: EmitCollector,
     total_budget_seconds: float | None,
+    request_timeout_seconds: float | None = None,
 ) -> bool:
     """消费 Runner 的步进输出，返回是否因预算触发中止。
 
     预算在每次 yield 之后检查并调用 request_stop()，让框架走
     _finalize_aborted_step 的收尾路径（补一条中断消息、正常 DONE），
     而不是由外层直接 cancel 协程。外层仍保留硬超时兜底。
+
+    request_timeout_seconds 额外约束单次模型往返。
     """
     budget = float(total_budget_seconds or 0)
     deadline = None
@@ -869,6 +944,16 @@ async def _consume_steps(
         except RuntimeError:  # pragma: no cover - 无事件循环的极端场景
             deadline = None
 
+    per_request_timeout = float(request_timeout_seconds or 0) + (
+        REQUEST_TIMEOUT_GRACE_SECONDS if request_timeout_seconds else 0
+    )
+    request_deadline = None
+    if per_request_timeout > 0:
+        try:
+            request_deadline = asyncio.get_running_loop().time() + per_request_timeout
+        except RuntimeError:  # pragma: no cover
+            request_deadline = None
+
     budget_exceeded = False
     async for response in runner.step_until_done(policy.max_steps):
         # 一轮 step 会 yield 多个 AgentResponse（llm_result / tool_call /
@@ -876,6 +961,28 @@ async def _consume_steps(
         # 用它计数才不会把轮数算成组件数。
         if getattr(response, "type", "") == "agent_stats":
             collector.rounds += 1
+            # 一次往返完成，重置单次请求计时。
+            if per_request_timeout > 0:
+                try:
+                    request_deadline = (
+                        asyncio.get_running_loop().time() + per_request_timeout
+                    )
+                except RuntimeError:  # pragma: no cover
+                    request_deadline = None
+
+        # 单次请求超时：请求本身没收尾就不能拖住整轮。
+        if request_deadline is not None and not budget_exceeded:
+            try:
+                request_expired = asyncio.get_running_loop().time() >= request_deadline
+            except RuntimeError:  # pragma: no cover
+                request_expired = False
+            if request_expired:
+                budget_exceeded = True
+                runner.request_stop()
+                logger.warning(
+                    f"[主动消息] 单次模型请求已超出 {per_request_timeout:.0f} 秒，"
+                    "已请求中止并按已收集内容收敛喵。"
+                )
 
         if deadline is not None and not budget_exceeded:
             try:
@@ -890,6 +997,124 @@ async def _consume_steps(
                     "已请求优雅中止并按已收集内容收敛喵。"
                 )
     return budget_exceeded
+
+
+class _ModelOverrideProvider:
+    """给回退 Provider 注入候选声明的模型覆盖。
+
+    unique_id 用于绕过框架 Runner 按 provider id 的去重。
+    """
+
+    def __init__(self, provider: Any, model: str, unique_id: str = "") -> None:
+        self._provider = provider
+        self._model = model
+        self._unique_id = unique_id
+
+    @property
+    def provider_config(self) -> dict:
+        config = dict(getattr(self._provider, "provider_config", {}) or {})
+        if self._unique_id:
+            config["id"] = self._unique_id
+        return config
+
+    def __getattr__(self, item: str) -> Any:
+        return getattr(self._provider, item)
+
+    def _inject(self, kwargs: dict) -> dict:
+        if self._model and not kwargs.get("model"):
+            kwargs["model"] = self._model
+        return kwargs
+
+    async def text_chat(self, **kwargs: Any) -> Any:
+        return await self._provider.text_chat(**self._inject(kwargs))
+
+    def text_chat_stream(self, **kwargs: Any) -> Any:
+        return self._provider.text_chat_stream(**self._inject(kwargs))
+
+
+def _resolve_fallback_providers(fallback_providers: Any, primary: Any = None) -> list:
+    """把 (provider, candidate) 回退项转换为可交给 Runner 的 Provider 列表。
+
+    候选声明了模型覆盖时用代理包装，否则原样传入。当回退项与主 Provider
+    是同一实例但模型不同时，补一个唯一 id 以绕过框架的去重。
+    """
+    primary_id = ""
+    if primary is not None:
+        config = getattr(primary, "provider_config", None)
+        if isinstance(config, dict):
+            primary_id = str(config.get("id") or "")
+    resolved: list = []
+    for item in fallback_providers or []:
+        if isinstance(item, (tuple, list)) and len(item) == 2:
+            provider, candidate = item
+        else:
+            provider, candidate = item, None
+        if provider is None:
+            continue
+        model = str(getattr(candidate, "model", "") or "") if candidate else ""
+        if not model:
+            resolved.append(provider)
+            continue
+        base_id = ""
+        config = getattr(provider, "provider_config", None)
+        if isinstance(config, dict):
+            base_id = str(config.get("id") or "")
+        unique_id = ""
+        if base_id and base_id == primary_id:
+            unique_id = f"{base_id}::{model}"
+        resolved.append(_ModelOverrideProvider(provider, model, unique_id))
+    return resolved
+
+
+def _sync_reviewed_components(response: Any, collector: EmitCollector) -> None:
+    """把响应钩子改写后的消息链回写到收集器。"""
+    if response is None:
+        return
+    chain_obj = getattr(response, "result_chain", None)
+    chain = getattr(chain_obj, "chain", None) if chain_obj is not None else None
+    if isinstance(chain, list):
+        collector.components = list(chain)
+
+
+def _revalidate_tool_set(tool_set: Any, policy: ToolPolicy) -> Any:
+    """按本轮策略重新校验工具集，剔除钩子注入的不合规工具。"""
+    if tool_set is None or not TOOL_LOOP_SUPPORTED:
+        return tool_set
+    try:
+        names = list(tool_set.names())
+    except Exception:  # noqa: BLE001 - 无法枚举时保守放行原集合
+        return tool_set
+
+    allowed = set(policy.select(names))
+    denied = [name for name in names if name not in allowed]
+    if not denied:
+        return tool_set
+    logger.warning(
+        "[主动消息] 请求钩子注入了策略外工具，已剔除喵: " + "、".join(denied)
+    )
+    filtered = ToolSet()
+    for name in allowed:
+        try:
+            tool = tool_set.get_tool(name)
+        except Exception:  # noqa: BLE001
+            tool = None
+        if tool is not None:
+            filtered.add_tool(tool)
+    return filtered
+
+
+def _build_review_response(final: Any, collector: EmitCollector) -> Any:
+    """构造供响应后置钩子审查的响应对象。"""
+    chain = list(getattr(collector, "components", None) or [])
+    if not chain:
+        return final
+    try:
+        return LLMResponse(
+            role="assistant",
+            result_chain=MessageChain(chain=list(chain)),
+        )
+    except Exception:  # noqa: BLE001 - 构造失败退回原始响应
+        return final
 
 
 async def _dispatch_request_hooks(
