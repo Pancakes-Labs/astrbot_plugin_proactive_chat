@@ -25,7 +25,9 @@ from ..domain.llm_failure import FailureKind
 from ..domain.llm_outcome import LlmOutcome
 from ..domain.model_scene import ModelScene
 from ..domain.tool_collection import EmitCollector
+from ..domain.tool_markup_cleaner import clean_chain_components, clean_llm_text
 from ..domain.tool_policy import MODE_OFF, ToolPolicy
+from .model_router import ModelPolicy
 
 # 硬超时在整轮预算之上再留的宽限，用于兜住适配层内部优雅中止本身卡住的情况。
 BUDGET_HARD_TIMEOUT_GRACE_SECONDS = 60.0
@@ -33,6 +35,12 @@ BUDGET_HARD_TIMEOUT_GRACE_SECONDS = 60.0
 # 空产出原地重试上限。调了工具却没 emit 通常是模型漏掉交付步骤，
 # 重来一次远比整轮作废、等下一个调度周期便宜。
 MAX_EMPTY_RETRIES = 1
+
+# 模型路由不可用时的兜底失败策略（只用到请求超时一项）。
+_DEFAULT_MODEL_POLICY = ModelPolicy()
+
+# 哨兵：本轮内容被响应钩子抑制。调用方据此直接结束。
+SUPPRESSED = object()
 
 
 def _provider_id(provider: Any) -> str:
@@ -135,6 +143,9 @@ class ToolLoopService:
             self._fill_trace(trace, None, 0, failures, error="provider_missing")
             return None
 
+        # 单次请求超时与同 provider 重试次数取自模型失败策略。
+        model_policy = self._model_policy(session_config)
+
         attempt = 0
         while True:
             try:
@@ -157,6 +168,7 @@ class ToolLoopService:
                     tool_set=tool_set,
                     primary_candidate=primary_candidate,
                     conversation=conversation,
+                    request_timeout_seconds=model_policy.request_timeout_seconds,
                 )
             except Exception as e:  # noqa: BLE001 - 计划外异常同样按已收集内容收敛
                 logger.error(
@@ -183,9 +195,12 @@ class ToolLoopService:
                     failures,
                     primary_candidate,
                     timed_out=False,
+                    expose_send_tool=policy.exposes_send_tool,
                 )
 
-            if planned_error is not None:
+            # 计划内错误（钩子终止 / 装配失败 / 预算耗尽）：只收敛已收集内容，
+            # 不再重试整轮。注意空串表示“无错误”，必须显式判定非空。
+            if planned_error:
                 self._fill_trace(
                     trace,
                     primary,
@@ -200,6 +215,10 @@ class ToolLoopService:
                     success=collector.has_content,
                     failures=failures,
                 )
+                if planned_error == "event_stopped":
+                    # 响应钩子已明确要求抑制本轮内容：既不投递也不回退生成。
+                    logger.info("[主动消息] 本轮内容被钩子抑制，放弃投递喵。")
+                    return SUPPRESSED
                 return self._finalize(
                     policy,
                     collector,
@@ -207,6 +226,7 @@ class ToolLoopService:
                     failures,
                     primary_candidate,
                     timed_out=timed_out,
+                    expose_send_tool=policy.exposes_send_tool,
                 )
 
             outcome = self._finalize(
@@ -216,11 +236,27 @@ class ToolLoopService:
                 failures,
                 primary_candidate,
                 timed_out=timed_out,
+                expose_send_tool=policy.exposes_send_tool,
             )
             if outcome is not None:
                 break
 
             # 空产出：既没 emit 也没有可用正文。原地重试一次再回落单轮生成。
+            # 预算耗尽或硬超时的轮次不再重试。
+            if timed_out or (result is not None and result.budget_exceeded):
+                logger.warning(
+                    "[主动消息] 工具循环因预算耗尽空产出，跳过重试直接回退喵。"
+                )
+                self._fill_trace(
+                    trace,
+                    primary,
+                    0,
+                    failures,
+                    candidate=primary_candidate,
+                    error="budget_exhausted",
+                )
+                return None
+
             if attempt >= MAX_EMPTY_RETRIES:
                 logger.warning(
                     "[主动消息] 工具循环重试后仍无任何可投递产出喵，回退单轮生成。"
@@ -239,8 +275,11 @@ class ToolLoopService:
             logger.warning(
                 f"[主动消息] 工具循环未产生可投递内容，第 {attempt} 次原地重试喵。"
             )
-            # 重试前清空上一轮收集到的轨迹，避免轮数被累加成两步。
+            # 重试前清空上一轮的轨迹与轮数，避免重复计入遥测与归档。
             collector.reset_rounds()
+            collector.tool_calls.clear()
+            collector.components.clear()
+            collector.emit_count = 0
 
         logger.info(
             f"[主动消息] 工具循环结束喵：轮内工具调用 {len(collector.tool_calls)} 次，"
@@ -249,6 +288,11 @@ class ToolLoopService:
         # Runner 内部回退会替换实际 Provider，必须按它回报，否则存档记成失败的模型。
         effective_provider = (result.effective_provider if result else None) or primary
         fallback_index = self._fallback_index(effective_provider, primary, fallbacks)
+        # 归档里记录真正发给模型的提示词，而不是阶段层的原始提示词。
+        if outcome is not None:
+            outcome.final_user_prompt = (
+                getattr(result, "actual_prompt", "") if result else ""
+            ) or final_user_prompt
         self._fill_trace(
             trace,
             effective_provider,
@@ -265,6 +309,16 @@ class ToolLoopService:
             fallback_index=fallback_index,
         )
         return outcome
+
+    def _model_policy(self, session_config: dict) -> Any:
+        """读取场景的模型失败策略；取不到时回落到默认值。"""
+        try:
+            router = getattr(self.plugin.llm_service, "model_router", None)
+            if router is None:
+                return _DEFAULT_MODEL_POLICY
+            return router.get_policy(session_config)
+        except Exception:  # noqa: BLE001 - 策略读取失败不应阻断整轮
+            return _DEFAULT_MODEL_POLICY
 
     async def _run_once(
         self,
@@ -283,6 +337,7 @@ class ToolLoopService:
         tool_set: Any,
         primary_candidate: Any,
         conversation: Any,
+        request_timeout_seconds: float | None = None,
     ) -> tuple[AgentRunResult | None, bool, str]:
         """执行一次循环，返回 (结果, 是否超时, 计划内错误标记)。"""
         hard_timeout = policy.total_budget_seconds + BUDGET_HARD_TIMEOUT_GRACE_SECONDS
@@ -307,6 +362,7 @@ class ToolLoopService:
                     # 预算交由适配层在每次 yield 后检查并优雅中止，
                     # 这里只保留一个兜底硬超时，防止内部收尾本身卡死。
                     total_budget_seconds=policy.total_budget_seconds,
+                    request_timeout_seconds=request_timeout_seconds,
                 ),
                 timeout=hard_timeout,
             )
@@ -370,21 +426,17 @@ class ToolLoopService:
 
     @staticmethod
     def _fallback_index(effective: Any, primary: Any, fallbacks: list) -> int:
-        """按实际生效 Provider 推算它在回退链中的下标。
-
-        0 表示首个候选即成功；回退列表按加载顺序排列，命中下标 +1 即为
-        实际位置。无法判定时退回 0，保持既有语义。
-        """
+        """按实际生效 Provider 推算它在回退链中的下标。"""
         if effective is None or effective is primary:
             return 0
-        for index, provider in enumerate(fallbacks or [], start=1):
+        for provider, candidate in fallbacks or []:
             if provider is effective:
-                return index
+                return max(int(getattr(candidate, "index", 0) or 0), 0)
             # 部分实现会重新实例化同 id 的 Provider，按 id 兜底比对。
             if _provider_id(provider) and _provider_id(provider) == _provider_id(
                 effective
             ):
-                return index
+                return max(int(getattr(candidate, "index", 0) or 0), 0)
         return 0
 
     # ------------------------------------------------------------------
@@ -423,11 +475,18 @@ class ToolLoopService:
             return None, None, [], failures
 
         primary, primary_candidate = loaded[0]
+        # 回退链保留候选本体
+        # 同一 Provider 换模型的回退也不能丢，按 (provider_id, model) 去重。
         fallbacks: list = []
-        for provider, _candidate in loaded[1:]:
-            if provider is primary or provider in fallbacks:
+        seen_keys: set[tuple[str, str]] = {
+            (_provider_id(primary), str(getattr(primary_candidate, "model", "") or ""))
+        }
+        for provider, candidate in loaded[1:]:
+            key = (_provider_id(provider), str(getattr(candidate, "model", "") or ""))
+            if key in seen_keys:
                 continue
-            fallbacks.append(provider)
+            seen_keys.add(key)
+            fallbacks.append((provider, candidate))
         return primary, primary_candidate, fallbacks, failures
 
     # ------------------------------------------------------------------
@@ -442,6 +501,7 @@ class ToolLoopService:
         candidate: Any,
         *,
         timed_out: bool,
+        expose_send_tool: bool = True,
     ) -> LlmOutcome | None:
         """把循环产出收敛为 LlmOutcome。
 
@@ -457,13 +517,24 @@ class ToolLoopService:
         )
 
         if collector.has_content:
-            chain = collector.components
+            # 收集到的组件要在进入投递链前清洗一次。
+            chain = clean_chain_components(
+                list(collector.components), extract_payload=True
+            )
             body_text = ""
-        elif text:
+            if not chain:
+                logger.warning("[主动消息] 收集到的组件清洗后为空喵。")
+                return None
+        elif text and expose_send_tool:
+            # 未挂载代理发送工具时，不能当作投递内容。
+            cleaned = clean_llm_text(text, extract_payload=True)
+            if not cleaned:
+                logger.warning("[主动消息] 工具循环正文清洗后为空喵。")
+                return None
             chain = []
-            body_text = text
+            body_text = cleaned
         else:
-            # 既无收集内容也无正文：整轮空产出，交由上层重试或重调度。
+            # 既无收集内容也无可用正文：整轮空产出，交由上层重试或重调度。
             logger.warning(
                 "[主动消息] 工具循环无任何可投递产出喵"
                 + ("（已超预算）" if timed_out else "")
@@ -480,6 +551,7 @@ class ToolLoopService:
             from_tool_loop=True,
             tool_rounds=collector.rounds,
             model=str(getattr(candidate, "model", "") or "") if candidate else "",
+            fallback_index=max(int(getattr(candidate, "index", 0) or 0), 0),
             failures=list(failures),
         )
 
@@ -507,4 +579,4 @@ class ToolLoopService:
             trace["error"] = error
 
 
-__all__ = ["ToolLoopService"]
+__all__ = ["SUPPRESSED", "ToolLoopService"]
