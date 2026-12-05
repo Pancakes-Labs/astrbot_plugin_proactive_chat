@@ -124,6 +124,15 @@ class ToolPolicy:
         """是否挂载代理发送工具。"""
         return self.enabled and self.expose_send_tool and self.mode != MODE_OFF
 
+    @property
+    def loop_enabled(self) -> bool:
+        """是否具备运行工具循环的基础条件（不含框架能力判定）。"""
+        return self.enabled and self.mode != MODE_OFF
+
+    def contract_enabled(self, framework_supported: bool = True) -> bool:
+        """提示词工具契约是否应启用。"""
+        return bool(framework_supported) and self.loop_enabled and self.exposes_send_tool
+
     @classmethod
     def from_session_config(cls, session_config: Any) -> ToolPolicy:
         """从会话配置解析策略，非法值一律回落默认。"""
@@ -174,15 +183,14 @@ class ToolPolicy:
 
     def _accept(self, name: str) -> bool:
         """单个工具的准入判定。"""
+        if is_dangerous(name):
+            return False
         if self.mode == MODE_ALLOWLIST:
             return name in self.allowed_tools
         if self.mode == MODE_ALL:
-            # all 模式下仍拦危险工具，除非用户显式登记。
-            return (not is_dangerous(name)) or name in self.allowed_tools
-        # readonly：只放只读安全集合；显式登记的额外工具也放行，但危险工具除外。
-        if name in self.allowed_tools:
-            return not is_dangerous(name)
-        return is_readonly_safe(name)
+            return True
+        # readonly：只读安全集合与用户显式登记的额外工具，危险工具已在上方拦截。
+        return is_readonly_safe(name) or name in self.allowed_tools
 
 
 def _as_bool(value: Any, default: bool) -> bool:
