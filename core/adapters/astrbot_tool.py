@@ -445,8 +445,7 @@ class AgentRunProbe:
     ) -> None:
         # 轨迹记录以 on_tool_start 为准，这里只回填结果。
         # 同名工具并发且完成顺序与启动顺序不一致时，优先按参数精确配对。
-        if self.running_tools > 0:
-            self.running_tools -= 1
+        self.running_tools = max(0, self.running_tools - 1)
         pending = self._open_records.get(tool.name) or []
         summary = _summarize_result(tool_result)
         if pending:
@@ -992,6 +991,9 @@ async def _consume_steps(
             # 只有 agent_stats 标记一次完整的模型往返。
             if getattr(response, "type", "") == "agent_stats":
                 collector.rounds += 1
+                # 一步的模型往返已结束，这里把计数归零，避免泄漏导致超时失效。
+                if probe is not None:
+                    probe.running_tools = 0
                 watchdog.resume()
 
             if watchdog.expired:
@@ -1036,6 +1038,7 @@ class _RequestWatchdog:
         self._timeout = float(timeout_seconds or 0)
         self._probe = probe
         self._task: asyncio.Task | None = None
+        self._resume = asyncio.Event()
         self.expired = False
 
     def start(self) -> None:
@@ -1047,8 +1050,10 @@ class _RequestWatchdog:
             self._task = None
 
     def resume(self) -> None:
-        """模型往返完成：清掉残留的过期标记，从零开始计下一次等待。"""
+        """模型往返完成：清掉过期标记，并通知看门狗重置本次等待的起点。"""
         self.expired = False
+        if self._task is not None:
+            self._resume.set()
 
     async def stop(self) -> None:
         task = self._task
@@ -1070,7 +1075,16 @@ class _RequestWatchdog:
         loop = asyncio.get_running_loop()
         deadline = loop.time() + self._timeout
         while True:
-            await asyncio.sleep(self.POLL_INTERVAL_SECONDS)
+            try:
+                await asyncio.wait_for(
+                    self._resume.wait(), timeout=self.POLL_INTERVAL_SECONDS
+                )
+                # 收到模型往返结束信号：本次等待的起点更新为当前时刻。
+                self._resume.clear()
+                deadline = loop.time() + self._timeout
+                continue
+            except asyncio.TimeoutError:
+                pass
             if self._tools_running():
                 # 工具执行期：顺延截止时间，不计入模型等待。
                 deadline = loop.time() + self._timeout
