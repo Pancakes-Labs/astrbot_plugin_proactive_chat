@@ -131,7 +131,9 @@ class ToolPolicy:
 
     def contract_enabled(self, framework_supported: bool = True) -> bool:
         """提示词工具契约是否应启用。"""
-        return bool(framework_supported) and self.loop_enabled and self.exposes_send_tool
+        return (
+            bool(framework_supported) and self.loop_enabled and self.exposes_send_tool
+        )
 
     @classmethod
     def from_session_config(cls, session_config: Any) -> ToolPolicy:
