@@ -617,6 +617,7 @@ class SenderService:
             initial_chain=initial_chain,
             event=event,
             sender_service=self,
+            extract_payload=not from_tool_loop,
         )
 
         if report is not None:

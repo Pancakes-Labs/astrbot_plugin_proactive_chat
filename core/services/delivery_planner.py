@@ -238,6 +238,7 @@ class DeliveryPlanner:
         initial_chain: list | None,
         event: Any,
         sender_service: Any,
+        extract_payload: bool = True,
     ) -> DeliveryPlan:
         """构建投递计划。
 
@@ -248,6 +249,7 @@ class DeliveryPlanner:
             initial_chain: DELIBERATE 产出的消息链，可为空。
             event: 伪事件，用于派发装饰钩子。
             sender_service: 提供装饰钩子与分段能力的发送服务。
+            extract_payload: 是否从 DSML 标记中还原载荷。
         """
         settings = self.get_settings(session_config)
         plan = DeliveryPlan(media_enabled=settings["enabled"])
@@ -267,7 +269,7 @@ class DeliveryPlanner:
             return plan
 
         # 2) 类型化清洗：钩子可能注入带标记的文本组件。
-        decorated = clean_chain_components(decorated)
+        decorated = clean_chain_components(decorated, extract_payload=extract_payload)
 
         # 3) 剥离交互组件 / 校验媒体来源。
         # 返回的 dropped 仅含真正被丢弃的组件；转占位的未知组件另计入 downgraded。
