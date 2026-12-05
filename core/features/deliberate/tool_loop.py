@@ -12,6 +12,7 @@ from astrbot.api import logger
 
 from ...domain.domain_enums import HookPoint, StageResult
 from ...pipeline.stage_protocol import BaseStage
+from ...services.tool_loop_service import SUPPRESSED
 
 
 class ToolLoopStage(BaseStage):
@@ -53,11 +54,19 @@ class ToolLoopStage(BaseStage):
             conversation=ctx.conversation,
             trace=trace,
         )
+        if outcome is SUPPRESSED:
+            logger.info("[主动消息] 本轮内容被钩子抑制，结束本次主动消息喵。")
+            ctx.abort("suppressed_by_hook")
+            return StageResult.STOP
+
         if outcome is None:
             logger.debug("[主动消息] 工具循环未产出，交由单轮生成兜底喵。")
             return StageResult.CONTINUE
 
-        outcome.final_user_prompt = final_user_prompt
+        # final_user_prompt 已由服务层按 Runner 实际收到的提示词回填，
+        # 这里只在缺失时才用阶段层的原始值兜底，避免归档与实际不符。
+        if not outcome.final_user_prompt:
+            outcome.final_user_prompt = final_user_prompt
         outcome.provider_id = str(trace.get("provider_id") or "")
         ctx.outcome = outcome
         logger.info(
