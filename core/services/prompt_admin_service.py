@@ -54,6 +54,11 @@ from ..domain.prompt_templates import (
 )
 from ..domain.tool_policy import ToolPolicy
 
+try:  # pragma: no cover - 取决于 AstrBot 版本
+    from ..adapters.astrbot_tool import TOOL_LOOP_SUPPORTED
+except Exception:  # noqa: BLE001 - 适配层不可用时按不支持处理
+    TOOL_LOOP_SUPPORTED = False
+
 # 预览/预演默认使用的未回复次数与流水条数。
 PREVIEW_DEFAULT_UNANSWERED = 0
 PREVIEW_DEFAULT_HISTORY_COUNT = 20
@@ -333,7 +338,10 @@ class PromptAdminService:
         运行期送给模型的提示词完全同源，不做任何前端近似模拟。
         """
         settings, _ = self._resolve_settings(draft_templates)
-        section = {PROMPT_SETTINGS_KEY: settings}
+        # 以真实默认配置为底座再覆盖草稿模板：预览必须能看到已保存的
+        # tool_settings，否则会按缺项默认值显示错误的工具契约。
+        section = copy.deepcopy(self._defaults_section()) or {}
+        section[PROMPT_SETTINGS_KEY] = settings
 
         # sampled=True 表示本轮是现场抽签（未指定任何定位条件），
         # 每次调用都可能抽到不同模板。前端据此提示用户，避免误认为结果不稳定。
@@ -370,7 +378,9 @@ class PromptAdminService:
             values[PLACEHOLDER_PLATFORM_HISTORY_LAST_TIME] = "未知"
 
         # 预览与运行期同源
-        tool_enabled = ToolPolicy.from_session_config(section).enabled
+        tool_enabled = ToolPolicy.from_session_config(section).contract_enabled(
+            TOOL_LOOP_SUPPORTED
+        )
         head_layers, tail_layers = build_prompt_layers(
             session_type,
             source_mode,

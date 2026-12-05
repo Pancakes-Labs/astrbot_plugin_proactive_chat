@@ -23,6 +23,7 @@ from typing import Any
 from astrbot.api import logger
 
 from ....utils.time_utils import format_current_time
+from ...adapters.astrbot_tool import TOOL_LOOP_SUPPORTED
 from ...domain.domain_enums import HookPoint, StageResult
 from ...domain.prompt_block import PromptBlock
 from ...domain.prompt_contract import (
@@ -113,8 +114,10 @@ class PromptStage(BaseStage):
         if format_mode != OUTPUT_FORMAT_CUSTOM:
             custom_style = ""
 
-        # 工具条款与运行时一致
-        tool_enabled = ToolPolicy.from_session_config(session_config).enabled
+        # 工具条款与运行时一致：只有工具循环确实会挂载代理发送工具时才插入契约。
+        tool_enabled = ToolPolicy.from_session_config(session_config).contract_enabled(
+            TOOL_LOOP_SUPPORTED
+        )
 
         ctx.prompts.remove_by_source(self.name)
         ctx.prompts.remove_extras_by_source(self.name)

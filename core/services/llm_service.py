@@ -32,7 +32,6 @@ from ..domain.prompt_templates import (
     session_type_of,
 )
 from ..domain.tool_markup_cleaner import clean_llm_text
-from ..domain.tool_policy import ToolPolicy
 from .model_router import RETRY_BACKOFF_SECONDS, ModelCandidate, ModelRouter
 
 try:  # pragma: no cover - 取决于 AstrBot 版本
@@ -248,7 +247,7 @@ class LlmService:
             format_mode, custom_style = get_output_format(session_config)
             if format_mode != OUTPUT_FORMAT_CUSTOM:
                 custom_style = ""
-            tool_enabled = ToolPolicy.from_session_config(session_config).enabled
+            tool_enabled = False
             head_layers, tail_layers = prompt_contract.build_prompt_layers(
                 session_type,
                 str(context_settings.get("source_mode") or ""),
