@@ -267,7 +267,7 @@ class DeliveryPlanner:
             return plan
 
         # 2) 类型化清洗：钩子可能注入带标记的文本组件。
-        decorated = clean_chain_components(decorated)
+        decorated = clean_chain_components(decorated, extract_payload=True)
 
         # 3) 剥离交互组件 / 校验媒体来源。
         # 返回的 dropped 仅含真正被丢弃的组件；转占位的未知组件另计入 downgraded。

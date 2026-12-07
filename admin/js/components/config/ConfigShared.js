@@ -29,6 +29,8 @@
         group_silence_settings: '🕊️',
         tts_settings: '🔊',
         segmented_reply_settings: '🔪',
+        tool_settings: '🔧',
+        rich_media_settings: '🖼️',
         web_admin: '🌐',
         notification_settings: '🔔',
         telemetry_config: '📡',
@@ -43,21 +45,35 @@
     }
 
     // 会话差异配置页只暴露可编辑字段子集，并跳过仅对服务端有意义的分组。
+    // 排序表只决定展示顺序：未列出的分组仍会自动追加在末尾，
+    // 避免新增可覆写分组时因忘记登记而在页面上静默消失。
+    const SESSION_SECTION_ORDER = Object.freeze([
+        'persona_id',
+        'model_settings',
+        'prompt_settings',
+        'startup_check_settings',
+        'group_silence_settings',
+        'context_settings',
+        'schedule_settings',
+        'tts_settings',
+        'segmented_reply_settings',
+        'tool_settings',
+        'rich_media_settings',
+    ]);
+
+    // 仅对服务端有意义、或由会话列表独立管理的字段，不在覆写页展示。
+    const SESSION_HIDDEN_KEYS = Object.freeze(['enabled', 'session_list', 'session_name']);
+
     function getSessionSchemaEntries(schema, sessionType) {
         const rootKey = 'session_defaults';
         const rootItems = (schema && schema[rootKey] && schema[rootKey].items) || {};
-        const orderedKeys = [
-            'persona_id',
-            'model_settings',
-            'prompt_settings',
-            'startup_check_settings',
-            'group_silence_settings',
-            'context_settings',
-            'schedule_settings',
-            'tts_settings',
-            'segmented_reply_settings',
-        ];
-        const hiddenKeys = new Set(['enabled', 'session_list']);
+        const hiddenKeys = new Set(SESSION_HIDDEN_KEYS);
+
+        // 先按排序表取已登记项，再补上 schema 中尚未登记的分组。
+        const knownKeys = SESSION_SECTION_ORDER.filter((key) => rootItems[key]);
+        const extraKeys = Object.keys(rootItems).filter(
+            (key) => !hiddenKeys.has(key) && !knownKeys.includes(key)
+        );
 
         const entries = [];
         const sessionNameSchema = rootItems.session_name || {
@@ -68,7 +84,8 @@
         };
         entries.push(['session_name', sessionNameSchema]);
 
-        orderedKeys
+        knownKeys
+            .concat(extraKeys)
             .filter((key) => {
                 if (hiddenKeys.has(key) || !rootItems[key]) return false;
                 // 群聊沉默配置只对群聊有意义，私聊覆写页不应出现。

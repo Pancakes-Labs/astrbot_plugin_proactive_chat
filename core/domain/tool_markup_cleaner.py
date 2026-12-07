@@ -338,11 +338,14 @@ def clean_llm_text(text: str, *, extract_payload: bool = True) -> str:
     return f"{body}\n{joined}" if body else joined
 
 
-def clean_chain_components(chain: list) -> list:
+def clean_chain_components(chain: list, *, extract_payload: bool = True) -> list:
     """清洗消息链中的纯文本组件。
 
     只对纯文本组件（Plain / Unknown）做清洗，清洗后为空则丢弃；
     媒体等非文本组件一律原样保留。
+
+    extract_payload 为 False 时不从 DSML 标记里还原载荷：链式工具调用的
+    产出已经是干净正文，再还原一次会与真实发送内容重复。
     """
     from .media_policy import is_text_component
 
@@ -357,7 +360,7 @@ def clean_chain_components(chain: list) -> list:
             cleaned.append(comp)
             continue
 
-        new_text = clean_llm_text(text)
+        new_text = clean_llm_text(text, extract_payload=extract_payload)
         if not new_text.strip():
             continue
         if new_text == text:

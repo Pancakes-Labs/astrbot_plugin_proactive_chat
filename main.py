@@ -34,6 +34,7 @@ from .core.services.scheduler_service import SchedulerService
 from .core.services.sender_service import SenderService
 from .core.services.session_service import SessionService
 from .core.services.storage_service import StorageService
+from .core.services.tool_loop_service import ToolLoopService
 from .core.store.override_store import OverrideStore
 from .utils.version_utils import get_plugin_version
 
@@ -78,6 +79,8 @@ class ProactiveChatPlugin(star.Star):
         self.prompt_preset_service = PromptPresetService(self)
         self.context_service = ContextService(self)
         self.llm_service = LlmService(self)
+        # 链式工具调用：编排工具循环并收敛产出，框架细节封在适配层。
+        self.tool_loop_service = ToolLoopService(self)
         # 投递计划与执行拆成两个服务：规划（清洗/剥离/分段/分组/TTS 判定）
         # 与发送（逐批投递/降级）解耦，后续工具产物与生图结果可复用同一计划。
         self.delivery_planner = DeliveryPlanner(self)
