@@ -35,9 +35,32 @@ class ContextBundle:
     """CONTEXT 阶段汇总结果。"""
 
     blocks: list[ContextBlock] = field(default_factory=list)
+    # 各来源的运行元信息（耗时/条数/截断量），供面板与遥测消费。
+    sources_meta: dict[str, dict[str, Any]] = field(default_factory=dict)
+    # 对话历史是否参与本轮注入（平台流水可用时为 False）。
+    include_history: bool = True
 
     def by_kind(self, kind: BlockKind) -> list[ContextBlock]:
         return [b for b in self.blocks if b.kind is kind]
+
+    def merged(self, kind: BlockKind) -> list[ContextBlock]:
+        """返回指定类型的全部块，按 (source order, source name) 稳定排序。
+
+        多个来源可能产出同一 kind（例如两个临时参考）。调用方必须用本方法
+        收集，不能用 context_block() 只取首个，否则后续块会被静默丢弃。
+        """
+        blocks = self.by_kind(kind)
+        blocks.sort(key=lambda b: (b.metadata.get("order", 0), b.source))
+        return blocks
+
+    def joined_text(self, kind: BlockKind, sep: str = "\n\n") -> str:
+        """把指定类型的所有文本块拼接为一段文本。"""
+        texts = [
+            b.content
+            for b in self.merged(kind)
+            if isinstance(b.content, str) and b.content.strip()
+        ]
+        return sep.join(texts)
 
     def add(self, block: ContextBlock) -> None:
         self.blocks.append(block)

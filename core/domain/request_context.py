@@ -73,17 +73,36 @@ class ProactiveContext:
         self.contexts.add(block)
 
     def context_block(self, kind: BlockKind) -> ContextBlock | None:
-        """返回指定类型的首个上下文块，不存在时返回 None。"""
-        blocks = self.contexts.by_kind(kind)
+        """返回指定类型的首个上下文块，不存在时返回 None。
+
+        注意：同一类型可能有多个来源产出（例如两个临时参考），
+        需要全部内容时请用 merged_contexts / 下方的类型属性。
+        """
+        blocks = self.contexts.merged(kind)
         return blocks[0] if blocks else None
+
+    def merged_contexts(self, kind: BlockKind) -> list[ContextBlock]:
+        """返回指定类型的全部上下文块（按来源稳定排序）。"""
+        return self.contexts.merged(kind)
 
     @property
     def history(self) -> list:
-        """稳定对话历史消息列表。"""
+        """稳定对话历史消息列表。
+
+        平台流水模式下若流水可用，真实历史不参与注入（避免同一语境注入两遍），
+        但人格卡自带的预设对话仍必须保留：它属于人格语气染色，不是对话历史。
+        预设对话在 CONTEXT 阶段被前置进本块，条数记录在 metadata.begin_dialogs。
+        """
         block = self.context_block(BlockKind.STABLE_HISTORY)
-        if block is not None and isinstance(block.content, list):
+        if block is None or not isinstance(block.content, list):
+            return []
+        if self.contexts.include_history:
             return block.content
-        return []
+        try:
+            begin_count = int(block.metadata.get("begin_dialogs", 0) or 0)
+        except Exception:
+            begin_count = 0
+        return block.content[:begin_count]
 
     @property
     def system_prompt(self) -> str:
@@ -95,11 +114,16 @@ class ProactiveContext:
 
     @property
     def platform_context(self) -> str:
-        """平台流水等临时参考文本。"""
-        block = self.context_block(BlockKind.TEMP_REFERENCE)
-        if block is not None and isinstance(block.content, str):
+        """平台流水等临时参考文本（多来源时按来源顺序拼接）。"""
+        return self.contexts.joined_text(BlockKind.TEMP_REFERENCE)
+
+    @property
+    def runtime_facts(self) -> dict[str, Any]:
+        """运行时事实字典（时间/未回复次数/会话类型等）。"""
+        block = self.context_block(BlockKind.RUNTIME_FACT)
+        if block is not None and isinstance(block.content, dict):
             return block.content
-        return ""
+        return {}
 
     # ------------------------------------------------------------------
     # 生成结果便捷访问
