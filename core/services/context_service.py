@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime
 from typing import Any
 
@@ -16,9 +15,14 @@ from ...utils.time_utils import (
     format_history_clock,
     format_relative_age,
 )
-from ..adapters.astrbot_conversation import load_conversation_history
 from ..adapters.astrbot_ltm import read_group_history_settings
 from ..domain.content_text import reduce_segment_text
+from ..domain.context_block import ContextBlock
+from ..domain.context_source import (
+    ContextLoadRequest,
+    normalize_mode,
+    resolve_history_policy,
+)
 from ..domain.persona_resolution import (
     BUILTIN_FALLBACK_PERSONA_PROMPT,
     PERSONA_SOURCE_CONVERSATION,
@@ -38,6 +42,8 @@ from ..domain.prompt_placeholders import (
     resolve_placeholders,
 )
 from ..domain.session_key import is_group_umo
+from .context_registry import ContextSourceRegistry
+from .conversation_resolver import ConversationResolver
 
 # AstrBot 的共享偏好存储用于读取会话级特殊规则（自定义规则）。
 try:  # pragma: no cover - 取决于 AstrBot 版本
@@ -72,6 +78,10 @@ def resolve_platform_history_prompt_template(section: Any = None) -> str:
 class ContextService:
     """上下文来源读取、清洗与 LLM 请求准备服务。"""
 
+    # 上下文总量预算兜底：只约束正文，不含提示词模板。
+    # 与平台流向的内置保险丝同属内部兜底，不作为用户可见旋钮。
+    CONTEXT_TOTAL_BUDGET_CHARS = 60000
+
     # 正文长度保险丝：只约束流水正文，不含提示词模板，也不作为可调配置暴露。
     # 条数（platform_history_count）才是唯一的用户可见旋钮，这里仅防极端长文。
     PLATFORM_HISTORY_BODY_MAX_CHARS = 20000
@@ -101,6 +111,38 @@ class ContextService:
 
     def __init__(self, plugin: Any) -> None:
         self.plugin = plugin
+        # 来源注册表与对话定位器由此处持有：流水线阶段与旧入口共用同一份。
+        self._source_registry: ContextSourceRegistry | None = None
+        self._conversation_resolver: ConversationResolver | None = None
+
+    @property
+    def conversation_resolver(self) -> ConversationResolver:
+        """惰性构造对话定位器。"""
+        resolver = self._conversation_resolver
+        if resolver is None:
+            resolver = ConversationResolver(self)
+            self._conversation_resolver = resolver
+        return resolver
+
+    @property
+    def source_registry(self) -> ContextSourceRegistry:
+        """惰性构造来源注册表。
+
+        来源清单工厂放在 features 层（来源实现也在那里），此处只做惰性导入，
+        避免 services 在模块加载期反向依赖 features 造成循环导入。
+        """
+        registry = self._source_registry
+        if registry is None:
+            from ..features.context.context_sources import (
+                build_default_context_sources,
+            )
+
+            registry = ContextSourceRegistry()
+            registry.register_all(build_default_context_sources(self))
+            for problem in registry.validate():
+                logger.warning(f"[主动消息] 上下文来源自检未通过喵：{problem}")
+            self._source_registry = registry
+        return registry
 
     # ------------------------------------------------------------------
     # 通用小工具
@@ -219,19 +261,9 @@ class ContextService:
         session_type = str(session_config.get("_session_type") or "")
 
         # 上下文来源模式：自动 / 对话历史 / 平台流水 / 两者混合。
-        # auto 理论上已在 config_service 按会话类型解析，这里做一次兜底，
-        # 避免直接构造配置（如测试或旧覆写）时落到非法值。
-        source_mode = settings.get("source_mode", "auto")
-        if source_mode == "auto" or source_mode not in {
-            "conversation_history",
-            "platform_message_history",
-            "hybrid",
-        }:
-            source_mode = (
-                "platform_message_history"
-                if session_type == "group"
-                else "conversation_history"
-            )
+        # 合法值与 auto 回退规则统一由 context_source 模块维护，
+        # 这里不再重复列举，新增模式只需改那一处。
+        source_mode = normalize_mode(settings.get("source_mode", "auto"), session_type)
 
         # 平台流水读取条数，限制在 [0, 1000] 内。
         try:
@@ -1219,268 +1251,49 @@ class ContextService:
         return content, len(trimmed_lines), len(content)
 
     # ------------------------------------------------------------------
-    # 上下文组装
+    # 上下文装配（来源注册表入口）
     # ------------------------------------------------------------------
-    async def build_effective_history_context(
+    async def load_context_blocks(
         self,
         session_id: str,
-        conversation_history: list[Any],
-        context_settings: dict[str, Any] | None = None,
+        conversation: Any = None,
+        conversation_id: str = "",
         unanswered_count: int = 0,
-    ) -> tuple[list[Any], str]:
-        """按配置构建最终注入给 LLM 的上下文。
+        session_config: dict[str, Any] | None = None,
+        context_settings: dict[str, Any] | None = None,
+    ) -> tuple[list[ContextBlock], dict[str, Any], bool, bool]:
+        """并行加载全部来源并做预算兜底（不含对话定位与写回）。
 
-        返回 (消息列表, 平台流水上下文文本)；平台流水为空时自动回退到对话历史。
+        Returns:
+            (上下文块, 来源元信息, 是否注入对话历史, 是否发生裁剪)
         """
-        if not isinstance(conversation_history, list):
-            conversation_history = []
+        from ..features.context.context_budget import apply_budget
 
         settings = context_settings or self.get_context_settings(session_id)
-        source_mode = settings["source_mode"]
-        conversation_count = len(conversation_history)
-
-        platform_records_count = 0
-        platform_injected_count = 0
-        platform_chars = 0
-        platform_context = ""
-
-        # 需要平台流水的两种模式：读取并格式化为动态上下文。
-        if source_mode in {"platform_message_history", "hybrid"}:
-            (
-                platform_records,
-                platform_records_count,
-            ) = await self.load_platform_message_history_records(
-                session_id=session_id,
-                limit=settings["platform_history_count"],
-            )
-            (
-                platform_context,
-                platform_injected_count,
-                platform_chars,
-            ) = self.format_platform_history_as_context(
-                platform_records,
-                include_bot_messages=settings["include_bot_messages"],
-                bot_identifiers=settings["bot_identifiers"],
-                max_chars=settings["platform_history_body_max_chars"],
-                context_settings=settings,
-                unanswered_count=unanswered_count,
-                is_group_session=is_group_umo(session_id),
-            )
-
-        # 依据模式决定最终注入的消息列表；平台流水缺失时回退对话历史。
-        if source_mode == "conversation_history":
-            contexts = conversation_history
-        elif source_mode == "platform_message_history":
-            if platform_context:
-                contexts = []
-            else:
-                logger.warning(
-                    f"[主动消息] 平台流水模式下没有读取到平台流水，已回退为对话历史，共 {conversation_count} 条喵。"
-                )
-                contexts = conversation_history
-        elif source_mode == "hybrid":
-            if platform_context:
-                contexts = conversation_history
-            else:
-                logger.warning(
-                    f"[主动消息] 混合模式下没有读取到平台流水，因此仅使用对话历史，共 {conversation_count} 条喵。"
-                )
-                contexts = conversation_history
-        else:
-            logger.warning(
-                f"[主动消息] 遇到未识别的上下文模式“{source_mode}”，已回退为对话历史喵。"
-            )
-            contexts = conversation_history
-
-        mode_label_map = {
-            "conversation_history": "对话历史",
-            "platform_message_history": "平台流水",
-            "hybrid": "混合模式",
-        }
-        source_mode_label = mode_label_map.get(source_mode, source_mode)
-        # 这里不报“最终上下文条数”：人格预设对话在调用方之后才注入，
-        # 此处统计的数字会与最终实际注入量不一致，反而误导排障。
-        logger.info(
-            f"[主动消息] 上下文注入来源：{source_mode_label}，读取到对话历史 {conversation_count} 条，"
-            f"平台流水原始记录 {platform_records_count} 条，注入上下文 {platform_injected_count} 条，"
-            f"平台流水上下文长度 {platform_chars} 字喵。"
+        config = session_config or {}
+        source_mode = normalize_mode(
+            settings.get("source_mode", "auto"),
+            settings.get("_session_type", ""),
         )
-        return contexts, platform_context
+        request = ContextLoadRequest(
+            session_id=session_id,
+            conversation_id=conversation_id,
+            conversation=conversation,
+            context_settings=settings,
+            unanswered_count=int(unanswered_count or 0),
+            session_config=config,
+        )
+        blocks, meta = await self.source_registry.load(
+            request, source_mode, settings.get("_session_type", "")
+        )
+        blocks, trimmed = apply_budget(blocks, self.CONTEXT_TOTAL_BUDGET_CHARS)
 
-    async def prepare_llm_request(
-        self, session_id: str, event: Any = None
-    ) -> dict | None:
-        """准备 LLM 请求所需的上下文、人格和最终 Prompt。
+        platform_meta = meta.get("platform_history") or {}
+        include_history, _ = resolve_history_policy(
+            source_mode,
+            int(platform_meta.get("injected_count", 0) or 0) > 0,
+            settings.get("_session_type", ""),
+        )
+        return blocks, meta, include_history, trimmed
 
-        流程：定位/创建对话 -> 解析人格 -> 组装上下文 -> 返回请求字典。
-        任一步骤失败返回 None，由调用方决定是否重调度。
-        """
-        plugin = self.plugin
-        try:
-            # 原始 UMO 与规范化 UMO 都作为候选，兼容历史键漂移。
-            candidate_session_ids = [session_id]
-            try:
-                normalized_session_id = plugin.session_service.normalize_session_id(
-                    session_id
-                )
-            except Exception:
-                normalized_session_id = session_id
 
-            if (
-                normalized_session_id
-                and normalized_session_id not in candidate_session_ids
-            ):
-                candidate_session_ids.append(normalized_session_id)
-
-            conv_id = None
-            effective_session_id = session_id
-            conversation = None
-            for candidate in candidate_session_ids:
-                conv_id = (
-                    await plugin.context.conversation_manager.get_curr_conversation_id(
-                        candidate
-                    )
-                )
-                if conv_id:
-                    effective_session_id = candidate
-                    break
-
-            # 没有任何候选会话存在对话时，尝试新建对话。
-            if not conv_id:
-                logger.info(
-                    f"[主动消息] {plugin.session_service.get_session_log_str(session_id)} 是新会话，尝试创建新对话喵。"
-                )
-                try:
-                    conv_id = (
-                        await plugin.context.conversation_manager.new_conversation(
-                            session_id
-                        )
-                    )
-                    logger.info(f"[主动消息] 新对话创建成功喵，ID: {conv_id}")
-                except ValueError:
-                    raise
-                except Exception as e:
-                    logger.error(f"[主动消息] 创建新对话失败喵: {e}", exc_info=True)
-                    return None
-
-            if not conv_id:
-                logger.warning(
-                    f"[主动消息] 无法获取或创建 {plugin.session_service.get_session_log_str(session_id)} 的对话 ID，跳过本次任务喵。"
-                )
-                return None
-
-            conversation = await plugin.context.conversation_manager.get_conversation(
-                effective_session_id, conv_id
-            )
-
-            pure_history_messages = await load_conversation_history(conversation)
-
-            # 统一人格入口：插件配置 > 配置档案 > 自定义规则 > 对话人格 > 默认人格。
-            persona = await self.resolve_persona(effective_session_id, conversation)
-            original_system_prompt = persona.system_prompt
-
-            if persona.disabled:
-                # 插件显式配置为不使用人格：按空提示词继续，而不是放弃本次任务。
-                logger.info(
-                    f"[主动消息] {plugin.session_service.get_session_log_str(effective_session_id)} 已禁用插件人格注入喵。"
-                )
-            elif not original_system_prompt:
-                logger.error(
-                    "[主动消息] 呜喵？！关键错误喵：无法加载任何人格设定，放弃喵。"
-                )
-                return None
-
-            # 读取未回复次数，注入平台流水模板用于语气控制。
-            context_settings = self.get_context_settings(effective_session_id)
-            current_unanswered_count = 0
-            try:
-                normalized_for_state = plugin.session_service.normalize_session_id(
-                    effective_session_id
-                )
-            except Exception:
-                normalized_for_state = effective_session_id
-            session_state = getattr(plugin, "session_data", {}).get(
-                normalized_for_state, {}
-            )
-            if isinstance(session_state, dict):
-                try:
-                    current_unanswered_count = int(
-                        session_state.get("unanswered_count", 0) or 0
-                    )
-                except Exception:
-                    current_unanswered_count = 0
-
-            (
-                effective_history_messages,
-                platform_context,
-            ) = await self.build_effective_history_context(
-                session_id=effective_session_id,
-                conversation_history=pure_history_messages,
-                context_settings=context_settings,
-                unanswered_count=current_unanswered_count,
-            )
-
-            # 在上下文传入人格卡自带的预设对话
-            if persona.begin_dialogs:
-                effective_history_messages = (
-                    list(persona.begin_dialogs) + effective_history_messages
-                )
-
-            persona_meta = f"人格 {persona.display_name}"
-            if persona.persona_id and persona.persona_id != persona.persona_name:
-                persona_meta += f"（ID {persona.persona_id}）"
-            persona_meta += f"，来源 {persona.source_label}"
-            persona_meta += f"，提示词 {len(original_system_prompt)} 字"
-            persona_meta += f"，预设对话 {persona.begin_dialog_count // 2} 组"
-            logger.info(
-                f"[主动消息] 上下文已准备完成（{persona_meta}，"
-                f"共 {len(effective_history_messages)} 条）喵。"
-            )
-            if plugin.telemetry and plugin.telemetry.enabled:
-                plugin._track_task(
-                    asyncio.create_task(
-                        plugin.telemetry.track_feature(
-                            "llm_context_prepared",
-                            {
-                                # history_count 含人格预设对话，与
-                                # conversation_history_count 分别上报，
-                                # 避免“上下文膨胀”类判断被预设对话误报。
-                                "history_count": len(effective_history_messages),
-                                "conversation_history_count": len(
-                                    pure_history_messages
-                                ),
-                                "begin_dialog_count": persona.begin_dialog_count,
-                                "context_source_mode": context_settings["source_mode"],
-                                "has_persona": bool(original_system_prompt),
-                                "persona_source": persona.source,
-                                "has_platform_context": bool(platform_context),
-                                "is_new_conversation": effective_session_id
-                                == session_id
-                                and conv_id is not None,
-                            },
-                        )
-                    )
-                )
-
-            return {
-                "conv_id": conv_id,
-                "history": effective_history_messages,
-                "platform_context": platform_context,
-                "system_prompt": original_system_prompt,
-                "session_id": effective_session_id,
-                "conversation": conversation,
-                "persona": persona,
-            }
-
-        except Exception as e:
-            logger.warning(f"[主动消息] 获取上下文或人格失败喵: {e}")
-            if plugin.telemetry and plugin.telemetry.enabled:
-                plugin._track_task(
-                    asyncio.create_task(
-                        plugin.telemetry.track_error(
-                            e,
-                            module="core.llm_adapter._prepare_llm_request",
-                        )
-                    )
-                )
-            return None
