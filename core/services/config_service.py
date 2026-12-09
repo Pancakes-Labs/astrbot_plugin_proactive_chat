@@ -15,6 +15,7 @@ from typing import Any
 from astrbot.api import logger
 
 from ..domain import config_keys as ck
+from ..domain.context_source import normalize_mode
 from ..domain.model_scene import format_model_ref, parse_model_ref_list
 from ..domain.session_key import is_friend_type, is_group_type
 
@@ -205,11 +206,8 @@ class ConfigService:
             mode = str(context_settings.get("source_mode") or "").strip()
             if not mode or mode == "auto":
                 # auto：私聊用对话历史、群聊用平台流水，等价旧版两套默认值。
-                context_settings["source_mode"] = (
-                    "platform_message_history"
-                    if session_type == SESSION_TYPE_GROUP
-                    else "conversation_history"
-                )
+                # 映射规则与运行时共用同一份定义，避免两处漂移。
+                context_settings["source_mode"] = normalize_mode("auto", session_type)
 
         config_copy["_session_type"] = session_type
         config_copy["_from_session_list"] = True
