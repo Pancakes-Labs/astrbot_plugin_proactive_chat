@@ -17,8 +17,9 @@ from ...utils.time_utils import (
 )
 from ..adapters.astrbot_ltm import read_group_history_settings
 from ..domain.content_text import reduce_segment_text
-from ..domain.context_block import ContextBlock
+from ..domain.context_block import BlockKind, ContextBlock
 from ..domain.context_source import (
+    SOURCE_PLATFORM_HISTORY,
     ContextLoadRequest,
     normalize_mode,
     resolve_history_policy,
@@ -1108,12 +1109,15 @@ class ContextService:
         context_settings: dict[str, Any] | None = None,
         unanswered_count: int = 0,
         is_group_session: bool = False,
-    ) -> tuple[str, int, int]:
+    ) -> tuple[str, int, int, Any]:
         """将平台聊天流水格式化为一段动态上下文文本。
 
         max_chars 只约束流水正文（含截断提示），不含提示词模板：模板长度不再
         挤占正文配额。超出时从最早的行开始裁剪并逐级降级，返回
-        (渲染结果, 采用行数, 最终文本字符数)。
+        (渲染结果, 采用行数, 最终文本字符数, 最后一条采用记录的时间)。
+        最后一项取实际采用的行而不是原始记录末条：末条可能是被
+        include_bot_messages 过滤掉的 bot 消息或空消息，那样时间会指向
+        模型根本没看到的那条。
 
         is_group_session 决定回退到哪一份默认模板：私聊与群聊的场景指令不同，
         混用会让私聊收到群聊文案。
@@ -1164,7 +1168,7 @@ class ContextService:
                 lines.append(f"{used_count}. {sender_name}: {text}")
 
         if not lines:
-            return "", 0, 0
+            return "", 0, 0, None
 
         max_chars = max(0, int(max_chars or 0))
         trimmed_lines = list(lines)
@@ -1248,7 +1252,7 @@ class ContextService:
         if dropped_hint:
             content = f"{dropped_hint}{content}"
 
-        return content, len(trimmed_lines), len(content)
+        return content, len(trimmed_lines), len(content), last_record_time
 
     # ------------------------------------------------------------------
     # 上下文装配（来源注册表入口）
@@ -1286,14 +1290,71 @@ class ContextService:
         blocks, meta = await self.source_registry.load(
             request, source_mode, settings.get("_session_type", "")
         )
+        # 人格预设对话必须在预算之前并入：它是历史块的一部分，
+        # 预算之后再加就会绕过总量兜底。
+        self._prepend_begin_dialogs(blocks)
+
         blocks, trimmed = apply_budget(blocks, self.CONTEXT_TOTAL_BUDGET_CHARS)
 
-        platform_meta = meta.get("platform_history") or {}
+        # 预算可能整块丢弃流水，或在正文层把它截空；
+        # 因此历史策略必须按裁剪后的实际结果判定，不能用裁剪前的计数。
+        platform_meta = meta.get("platform_history")
+        if platform_meta is not None:
+            platform_meta["injected_count"] = self._effective_injected_count(blocks)
+
         include_history, _ = resolve_history_policy(
             source_mode,
-            int(platform_meta.get("injected_count", 0) or 0) > 0,
+            int((platform_meta or {}).get("injected_count", 0) or 0) > 0,
             settings.get("_session_type", ""),
         )
         return blocks, meta, include_history, trimmed
+
+    def _prepend_begin_dialogs(self, blocks: list[ContextBlock]) -> None:
+        """把人格卡自带的示例对话前置进历史块。
+
+        必须在预算之前调用，否则预设对话不参与总量核算。
+        metadata.count 仍保持为纯历史条数，日志与遥测不被预设对话污染。
+        """
+        persona = None
+        for block in blocks:
+            if block.kind is BlockKind.SYSTEM_PROMPT:
+                persona = block.metadata.get("persona")
+                break
+        begin_dialogs = getattr(persona, "begin_dialogs", None)
+        if not begin_dialogs:
+            return
+
+        for index, block in enumerate(blocks):
+            if block.kind is not BlockKind.STABLE_HISTORY:
+                continue
+            current = block.content if isinstance(block.content, list) else []
+            blocks[index] = ContextBlock(
+                kind=block.kind,
+                content=list(begin_dialogs) + list(current),
+                source=block.source,
+                metadata={**block.metadata, "begin_dialogs": len(begin_dialogs)},
+            )
+            return
+
+    @staticmethod
+    def _effective_injected_count(blocks: list[ContextBlock]) -> int:
+        """预算裁剪后仍真正可用的流水行数。
+
+        整块被丢弃或正文被截空都算 0：此时流水对模型不可见，
+        若仍按裁剪前的条数判定，对话历史会被一并关掉，两种历史同时消失。
+        """
+        for block in blocks:
+            if block.kind is not BlockKind.TEMP_REFERENCE:
+                continue
+            if block.source != SOURCE_PLATFORM_HISTORY:
+                continue
+            content = block.content
+            if not isinstance(content, str) or not content.strip():
+                return 0
+            try:
+                return int(block.metadata.get("injected_count", 0) or 0)
+            except Exception:
+                return 0
+        return 0
 
 
