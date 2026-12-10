@@ -39,6 +39,7 @@ class PlatformHistorySource:
             content,
             injected_count,
             chars,
+            last_time,
         ) = self.context_service.format_platform_history_as_context(
             records,
             include_bot_messages=bool(settings.get("include_bot_messages", True)),
@@ -53,7 +54,10 @@ class PlatformHistorySource:
             "records_count": records_count,
             "injected_count": injected_count,
             "chars": chars,
-            "last_time": _last_record_time(records),
+            # 取实际采用记录的末条，避免占位符指向被过滤掉的消息。
+            "last_time": _last_time_label(last_time),
+            # 流水按时间从旧到新排列：预算部分截断必须保留尾部（最新内容）。
+            "truncate_tail": True,
         }
         return [
             ContextBlock(
@@ -70,14 +74,11 @@ def _is_group(session_id: str) -> bool:
     return is_group_umo(session_id)
 
 
-def _last_record_time(records: list[Any]) -> str:
-    """取最后一条记录的时间原值，供提示词占位符使用。"""
-    if not records:
+def _last_time_label(value: Any) -> str:
+    """把最后一条采用记录的时间归一化为字符串，供占位符使用。"""
+    if value is None:
         return ""
-    last = records[-1]
-    if isinstance(last, dict):
-        return str(last.get("created_at") or "")
-    return str(getattr(last, "created_at", "") or "")
+    return str(value or "")
 
 
 __all__ = ["PlatformHistorySource"]
