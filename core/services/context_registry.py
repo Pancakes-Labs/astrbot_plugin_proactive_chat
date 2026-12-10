@@ -29,7 +29,7 @@ from ..domain.context_source import (
 )
 
 # 汇总来源元信息时要跳过的块字段
-_META_SKIP_KEYS = frozenset({"order", "persona", "begin_dialogs"})
+_META_SKIP_KEYS = frozenset({"order", "persona", "begin_dialogs", "failed"})
 
 
 class ContextSourceError(Exception):
@@ -159,7 +159,9 @@ class ContextSourceRegistry:
         for source, (source_blocks, source_meta) in zip(sources, results):
             blocks.extend(source_blocks)
             meta[source.name] = source_meta
-            if source_meta.get("required"):
+            # 只认 failed 标志：required 表示来源是必需的，正常成功时也会带，
+            # 拿它判失败会让每一轮都被误判为异常。
+            if source_meta.get("failed"):
                 failures.append(
                     f"{source.name}: {source_meta.get('error') or '加载失败'}"
                 )
@@ -190,8 +192,9 @@ class ContextSourceRegistry:
                 "error": str(e),
                 "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
             }
+            # 必需来源失败才需要上抛；非必需来源继续降级为空块。
             if required:
-                failure_meta["required"] = True
+                failure_meta["failed"] = True
             return [], failure_meta
 
         blocks = [block for block in (raw_blocks or []) if block is not None]
@@ -210,6 +213,7 @@ class ContextSourceRegistry:
                     continue
                 meta.setdefault(key, value)
         meta["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 1)
+        # 成功路径绝不写 failed，避免被 load 误判为失败。
         if required:
             meta["required"] = True
         return blocks, meta
