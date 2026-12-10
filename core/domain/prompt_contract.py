@@ -111,9 +111,6 @@ CONTEXT_PROMPTS: dict[str, str] = {
     ),
 }
 
-# 参与注入的历史类来源。其余来源（人格、运行时事实）不需要这段说明。
-REFERENCE_SOURCES: tuple[str, ...] = ("conversation", "platform_history")
-
 # 新契约：key 为实际启用的历史来源集合。
 # 三个既有组合的文案与上方逐字一致，新增组合走下面的通用生成逻辑。
 CONTEXT_PROMPTS_BY_SOURCES: dict[frozenset, str] = {
@@ -130,6 +127,10 @@ SOURCE_REFERENCE_LINES: dict[str, str] = {
     ),
     "conversation": "- 你会看到你与此前对话对象之间的对话历史。",
 }
+
+# 参与注入的历史类来源：能给出说明句的来源都算，新增来源只需补一行文案。
+# 从文案表自身推导，避免白名单与文案表两处漂移导致新来源被静默过滤。
+REFERENCE_SOURCES: frozenset[str] = frozenset(SOURCE_REFERENCE_LINES)
 
 
 def build_context_reference_text(source_names, context_source_mode: str = "") -> str:
