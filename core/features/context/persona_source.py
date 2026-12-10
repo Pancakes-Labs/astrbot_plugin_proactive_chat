@@ -21,6 +21,8 @@ class PersonaSource:
     name = SOURCE_PERSONA
     kinds = (BlockKind.SYSTEM_PROMPT,)
     order = 30
+    # 人格解析异常必须中止本轮，不能被空块冒充成人格为空。
+    required = True
 
     def __init__(self, context_service: Any) -> None:
         self.context_service = context_service

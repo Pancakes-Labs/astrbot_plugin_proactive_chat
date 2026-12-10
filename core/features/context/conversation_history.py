@@ -17,6 +17,8 @@ class ConversationSource:
     name = SOURCE_CONVERSATION
     kinds = (BlockKind.STABLE_HISTORY,)
     order = 10
+    # 历史读取失败时不应带空上下文继续生成。
+    required = True
 
     async def load(self, request: ContextLoadRequest) -> list[ContextBlock]:
         history = await load_conversation_history(request.conversation)

@@ -28,6 +28,21 @@ from ..domain.context_source import (
     resolve_mode_set,
 )
 
+# 汇总来源元信息时要跳过的块字段
+_META_SKIP_KEYS = frozenset({"order", "persona", "begin_dialogs"})
+
+
+class ContextSourceError(Exception):
+    """必需上下文来源加载失败。
+
+    单独定义类型，让阶段层能把这种失败与其它异常区分开，
+    并沿用旧实现的放弃本轮 + 重新调度语义。
+    """
+
+    def __init__(self, failures: list[str]) -> None:
+        self.failures = list(failures)
+        super().__init__("；".join(failures))
+
 
 class ContextSourceRegistry:
     """收集并调度上下文来源。"""
@@ -64,8 +79,7 @@ class ContextSourceRegistry:
     def validate(self) -> list[str]:
         """启动期自检，返回问题列表（空表示通过）。
 
-        这里只做结构校验，不执行任何来源：
-        注册了但没生效、模式引用了不存在的来源，都是这类重构最容易留下的坑。
+        这里只做结构校验，不执行任何来源。
         """
         problems: list[str] = []
 
@@ -74,20 +88,29 @@ class ContextSourceRegistry:
                 if source_name not in self._sources:
                     problems.append(f"模式 {name} 引用了未注册的来源 {source_name}")
 
+        # 注册了但没被任何模式引用的来源永远不会执行，属于最容易忽略的配置错误。
+        used_names = {name for preset in MODE_PRESETS.values() for name in preset}
+
+        producible: set[BlockKind] = set()
         for name, source in self._sources.items():
-            kinds = getattr(source, "kinds", ())
+            kinds = tuple(getattr(source, "kinds", ()) or ())
             if not kinds:
                 problems.append(f"来源 {name} 未声明 kinds")
+            else:
+                producible.update(kinds)
             loader = getattr(source, "load", None)
             if not callable(loader):
                 problems.append(f"来源 {name} 缺少 load 方法")
+            if name not in used_names:
+                problems.append(
+                    f"来源 {name} 未参与任何模式预设，新增后需在 MODE_PRESETS 中引用"
+                )
 
-        if self._sources:
-            producible = {
-                kind for source in self._sources.values() for kind in (source.kinds or ())
-            }
-            if not producible & {BlockKind.STABLE_HISTORY, BlockKind.TEMP_REFERENCE}:
-                problems.append("没有任何来源产出可供模型参考的历史或临时材料")
+        if self._sources and not producible & {
+            BlockKind.STABLE_HISTORY,
+            BlockKind.TEMP_REFERENCE,
+        }:
+            problems.append("没有任何来源产出可供模型参考的历史或临时材料")
 
         return problems
 
@@ -114,6 +137,9 @@ class ContextSourceRegistry:
 
         Returns:
             (上下文块列表, 各来源元信息)
+
+        Raises:
+            ContextSourceError: 任一需求来源加载失败。
         """
         sources = self.resolve(source_mode, session_type)
         if not sources:
@@ -129,9 +155,18 @@ class ContextSourceRegistry:
 
         blocks: list[ContextBlock] = []
         meta: dict[str, dict[str, Any]] = {}
+        failures: list[str] = []
         for source, (source_blocks, source_meta) in zip(sources, results):
             blocks.extend(source_blocks)
             meta[source.name] = source_meta
+            if source_meta.get("required"):
+                failures.append(
+                    f"{source.name}: {source_meta.get('error') or '加载失败'}"
+                )
+
+        # 必需来源失败时不能让空块冒充正常结果，否则会静默丢掉人格或历史。
+        if failures:
+            raise ContextSourceError(failures)
 
         meta["_total"] = {"elapsed_ms": round((time.perf_counter() - started) * 1000, 1)}
         return blocks, meta
@@ -141,17 +176,21 @@ class ContextSourceRegistry:
         source: ContextSource,
         request: ContextLoadRequest,
     ) -> tuple[list[ContextBlock], dict[str, Any]]:
-        """执行单个来源，异常降级为一条元信息而不是中断整条链路。"""
+        """执行单个来源，异常降级为一条元信息而不是中断其它来源。"""
         started = time.perf_counter()
         order = int(getattr(source, "order", 100) or 0)
+        required = bool(getattr(source, "required", False))
         try:
             raw_blocks = await source.load(request)
-        except Exception as e:  # noqa: BLE001 - 单来源失败不应击穿管线
+        except Exception as e:  # noqa: BLE001 - 单来源失败不应击穿其它来源
             logger.warning(f"[主动消息] 上下文来源 {source.name} 加载失败喵: {e}")
-            return [], {
+            failure_meta: dict[str, Any] = {
                 "error": str(e),
                 "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
             }
+            if required:
+                failure_meta["required"] = True
+            return [], failure_meta
 
         blocks = [block for block in (raw_blocks or []) if block is not None]
         # order 由注册表统一注入，来源自身无需关心排序。
@@ -160,10 +199,18 @@ class ContextSourceRegistry:
                 block.source = source.name
             block.metadata.setdefault("order", order)
 
-        return blocks, {
-            "blocks": len(blocks),
-            "elapsed_ms": round((time.perf_counter() - started) * 1000, 1),
-        }
+        # 来源自身的统计（注入条数、最后发言时间等）写在块 metadata 上，
+        # 必须汇总回调用方，否则历史策略与提示词能力会一律读成 0。
+        meta: dict[str, Any] = {"blocks": len(blocks)}
+        for block in blocks:
+            for key, value in block.metadata.items():
+                if key in _META_SKIP_KEYS:
+                    continue
+                meta.setdefault(key, value)
+        meta["elapsed_ms"] = round((time.perf_counter() - started) * 1000, 1)
+        if required:
+            meta["required"] = True
+        return blocks, meta
 
 
-__all__ = ["ContextSourceRegistry"]
+__all__ = ["ContextSourceError", "ContextSourceRegistry"]

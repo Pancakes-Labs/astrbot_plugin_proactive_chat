@@ -130,6 +130,8 @@ class ContextSource(Protocol):
     name: str
     kinds: tuple[BlockKind, ...]
     order: int
+    # 必需来源失败时注册表会上抛，阶段层据此放弃本轮而不是带空上下文继续。
+    required: bool
 
     async def load(self, request: ContextLoadRequest) -> list:
         """加载本来源的上下文块，返回 ContextBlock 列表。"""
