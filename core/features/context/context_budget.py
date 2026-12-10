@@ -38,7 +38,9 @@ def _block_length(block: ContextBlock) -> int:
     return 0
 
 
-def apply_budget(blocks: list[ContextBlock], max_chars: int) -> tuple[list[ContextBlock], bool]:
+def apply_budget(
+    blocks: list[ContextBlock], max_chars: int
+) -> tuple[list[ContextBlock], bool]:
     """按可裁剪内容的总量上限裁剪上下文块，返回 (结果块列表, 是否发生裁剪)。
 
     只对文本类内容做硬截断，不改变块的 kind 与 source。

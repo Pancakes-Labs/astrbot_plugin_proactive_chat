@@ -151,7 +151,9 @@ def build_context_reference_text(source_names, context_source_mode: str = "") ->
     if preset is not None:
         return preset
 
-    lines = [SOURCE_REFERENCE_LINES[name] for name in names if name in SOURCE_REFERENCE_LINES]
+    lines = [
+        SOURCE_REFERENCE_LINES[name] for name in names if name in SOURCE_REFERENCE_LINES
+    ]
     if not lines:
         return ""
     if len(lines) == 1:
@@ -159,6 +161,7 @@ def build_context_reference_text(source_names, context_source_mode: str = "") ->
     return "[你在参考什么]\n- 你同时拥有多种参考材料，它们可以相互印证。\n" + "\n".join(
         lines
     )
+
 
 # ----------------------------------------------------------------------
 # 后置契约：输出风格（可被用户自定义格式替换）

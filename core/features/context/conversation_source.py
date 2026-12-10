@@ -53,15 +53,18 @@ class ContextStage(BaseStage):
 
         # ---- 2. 并行加载各来源 + 预算兜底 ----
         try:
-            blocks, sources_meta, include_history, trimmed = (
-                await context_service.load_context_blocks(
-                    session_id=effective_session_id,
-                    conversation=target.conversation,
-                    conversation_id=target.conversation_id,
-                    unanswered_count=int(ctx.unanswered_count or 0),
-                    session_config=session_config,
-                    context_settings=context_settings,
-                )
+            (
+                blocks,
+                sources_meta,
+                include_history,
+                trimmed,
+            ) = await context_service.load_context_blocks(
+                session_id=effective_session_id,
+                conversation=target.conversation,
+                conversation_id=target.conversation_id,
+                unanswered_count=int(ctx.unanswered_count or 0),
+                session_config=session_config,
+                context_settings=context_settings,
             )
         except ContextSourceError as e:
             # 必需来源（人格/对话历史）失败时沿用旧实现语义：放弃本轮并重调度，
@@ -79,7 +82,9 @@ class ContextStage(BaseStage):
         persona_block = _find(blocks, BlockKind.SYSTEM_PROMPT)
         persona = persona_block.metadata.get("persona") if persona_block else None
         if persona_block is not None and persona_block.metadata.get("fatal"):
-            logger.error("[主动消息] 呜喵？！关键错误喵：无法加载任何人格设定，放弃喵。")
+            logger.error(
+                "[主动消息] 呜喵？！关键错误喵：无法加载任何人格设定，放弃喵。"
+            )
             ctx.abort("context_prepare_failed")
             return StageResult.RESCHEDULE
 
@@ -193,9 +198,7 @@ def _pure_history_count(blocks: list[ContextBlock]) -> int:
     return len(block.content) if isinstance(block.content, list) else 0
 
 
-def _expose_platform_meta(
-    ctx, sources_meta: dict[str, dict[str, Any]]
-) -> None:
+def _expose_platform_meta(ctx, sources_meta: dict[str, dict[str, Any]]) -> None:
     """把流水元信息挂到 ctx 上，供 PROMPT 阶段读取条数与最后发言时间。"""
     platform_meta = sources_meta.get("platform_history") or {}
     ctx.platform_history_injected_count = int(
@@ -241,7 +244,9 @@ def _track_prepared(
     except Exception:
         begin_count = 0
 
-    pure_count = _pure_history_count(list(ctx.contexts.merged(BlockKind.STABLE_HISTORY)))
+    pure_count = _pure_history_count(
+        list(ctx.contexts.merged(BlockKind.STABLE_HISTORY))
+    )
 
     plugin._track_task(
         asyncio.create_task(

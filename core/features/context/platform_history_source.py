@@ -29,11 +29,12 @@ class PlatformHistorySource:
     async def load(self, request: ContextLoadRequest) -> list[ContextBlock]:
         settings = request.context_settings or {}
 
-        records, records_count = (
-            await self.context_service.load_platform_message_history_records(
-                session_id=request.session_id,
-                limit=int(settings.get("platform_history_count", 50) or 0),
-            )
+        (
+            records,
+            records_count,
+        ) = await self.context_service.load_platform_message_history_records(
+            session_id=request.session_id,
+            limit=int(settings.get("platform_history_count", 50) or 0),
         )
         (
             content,

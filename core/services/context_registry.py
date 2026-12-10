@@ -168,7 +168,9 @@ class ContextSourceRegistry:
         if failures:
             raise ContextSourceError(failures)
 
-        meta["_total"] = {"elapsed_ms": round((time.perf_counter() - started) * 1000, 1)}
+        meta["_total"] = {
+            "elapsed_ms": round((time.perf_counter() - started) * 1000, 1)
+        }
         return blocks, meta
 
     @staticmethod

@@ -296,7 +296,11 @@ def build_capabilities(
         names.discard("persona")
         names.discard("runtime_fact")
     else:
-        names = {name for name in source_names if name in {"conversation", "platform_history"}}
+        names = {
+            name
+            for name in source_names
+            if name in {"conversation", "platform_history"}
+        }
 
     has_platform = "platform_history" in names and platform_history_count > 0
     has_conversation = "conversation" in names and conversation_history_count > 0
