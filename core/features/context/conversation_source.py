@@ -22,6 +22,7 @@ from ...domain.context_block import BlockKind, ContextBlock
 from ...domain.context_source import mode_label, normalize_mode
 from ...domain.domain_enums import HookPoint, StageResult
 from ...pipeline.stage_protocol import BaseStage
+from ...services.context_registry import ContextSourceError
 
 
 class ContextStage(BaseStage):
@@ -50,24 +51,31 @@ class ContextStage(BaseStage):
         )
         context_settings = context_service.get_context_settings(effective_session_id)
 
-        # ---- 2~3. 并行加载各来源 + 预算兜底 ----
-        blocks, sources_meta, include_history, trimmed = (
-            await context_service.load_context_blocks(
-                session_id=effective_session_id,
-                conversation=target.conversation,
-                conversation_id=target.conversation_id,
-                unanswered_count=int(ctx.unanswered_count or 0),
-                session_config=session_config,
-                context_settings=context_settings,
+        # ---- 2. 并行加载各来源 + 预算兜底 ----
+        try:
+            blocks, sources_meta, include_history, trimmed = (
+                await context_service.load_context_blocks(
+                    session_id=effective_session_id,
+                    conversation=target.conversation,
+                    conversation_id=target.conversation_id,
+                    unanswered_count=int(ctx.unanswered_count or 0),
+                    session_config=session_config,
+                    context_settings=context_settings,
+                )
             )
-        )
+        except ContextSourceError as e:
+            # 必需来源（人格/对话历史）失败时沿用旧实现语义：放弃本轮并重调度，
+            # 不能带着空人格或空历史继续生成并投递。
+            logger.error(f"[主动消息] 必需上下文来源加载失败，放弃本轮喵: {e}")
+            ctx.abort("context_prepare_failed")
+            return StageResult.RESCHEDULE
         if trimmed:
             sources_meta["_total"] = {
                 **sources_meta.get("_total", {}),
                 "trimmed": True,
             }
 
-        # ---- 4. 人格缺失判定 ----
+        # ---- 3. 人格缺失判定 ----
         persona_block = _find(blocks, BlockKind.SYSTEM_PROMPT)
         persona = persona_block.metadata.get("persona") if persona_block else None
         if persona_block is not None and persona_block.metadata.get("fatal"):
@@ -75,12 +83,13 @@ class ContextStage(BaseStage):
             ctx.abort("context_prepare_failed")
             return StageResult.RESCHEDULE
 
-        # ---- 5. 模式策略 + 人格预设对话前置 ----
+        # ---- 4. 模式策略 ----
+        # 人格预设对话已由 context_service 在预算之前并入历史块，
+        # 这里不能再前置一次，否则会被重复注入两遍。
         ctx.contexts.include_history = include_history
-        _prepend_begin_dialogs(blocks, persona)
         self._log_fallback(context_settings, sources_meta, blocks)
 
-        # ---- 6. 装配进 ctx ----
+        # ---- 5. 装配进 ctx ----
         self._replace_blocks(ctx, context_service, blocks, sources_meta)
         _expose_platform_meta(ctx, sources_meta)
 
@@ -182,31 +191,6 @@ def _pure_history_count(blocks: list[ContextBlock]) -> int:
     if isinstance(count, int):
         return count
     return len(block.content) if isinstance(block.content, list) else 0
-
-
-def _prepend_begin_dialogs(blocks: list[ContextBlock], persona: Any) -> None:
-    """把人格卡自带的示例对话前置进历史块。
-
-    旧实现是在组装结果上直接前置；这里改在历史块内前置，
-    并保留 metadata.count 为纯历史条数，日志与遥测才不会被预设对话污染。
-    """
-    if persona is None:
-        return
-    begin_dialogs = getattr(persona, "begin_dialogs", None)
-    if not begin_dialogs:
-        return
-
-    for index, block in enumerate(blocks):
-        if block.kind is not BlockKind.STABLE_HISTORY:
-            continue
-        current = block.content if isinstance(block.content, list) else []
-        blocks[index] = ContextBlock(
-            kind=block.kind,
-            content=list(begin_dialogs) + list(current),
-            source=block.source,
-            metadata={**block.metadata, "begin_dialogs": len(begin_dialogs)},
-        )
-        return
 
 
 def _expose_platform_meta(

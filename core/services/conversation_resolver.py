@@ -48,9 +48,15 @@ class ConversationResolver:
         conv_id = None
         effective_session_id = session_id
         for candidate in candidate_session_ids:
-            conv_id = await plugin.context.conversation_manager.get_curr_conversation_id(
-                candidate
-            )
+            try:
+                conv_id = (
+                    await plugin.context.conversation_manager.get_curr_conversation_id(
+                        candidate
+                    )
+                )
+            except Exception as e:  # noqa: BLE001 - 读失败按无对话处理，走重调度
+                logger.warning(f"[主动消息] 读取对话 ID 失败，按无对话处理喵: {e}")
+                return None
             if conv_id:
                 effective_session_id = candidate
                 break
@@ -76,9 +82,13 @@ class ConversationResolver:
             )
             return None
 
-        conversation = await plugin.context.conversation_manager.get_conversation(
-            effective_session_id, conv_id
-        )
+        try:
+            conversation = await plugin.context.conversation_manager.get_conversation(
+                effective_session_id, conv_id
+            )
+        except Exception as e:  # noqa: BLE001 - 读失败按无对话处理，走重调度
+            logger.warning(f"[主动消息] 读取对话内容失败，本轮跳过喵: {e}")
+            return None
         return ConversationTarget(
             session_id=effective_session_id,
             conversation_id=conv_id,
