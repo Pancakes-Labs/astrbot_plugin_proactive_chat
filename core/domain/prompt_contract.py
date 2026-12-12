@@ -92,7 +92,7 @@ SCENE_PROMPT_FALLBACK = (
 # ----------------------------------------------------------------------
 # 场景层：按上下文来源给出的“你看到的是什么”
 # ----------------------------------------------------------------------
-# key 必须与 source_mode 的实际取值逐字一致。
+# 旧契约：key 为 source_mode 取值。保留于此供预览等只知模式的调用方使用。
 CONTEXT_PROMPTS: dict[str, str] = {
     "platform_message_history": (
         "[你在参考什么]\n"
@@ -110,6 +110,58 @@ CONTEXT_PROMPTS: dict[str, str] = {
         "[你在参考什么]\n- 你同时拥有对话历史与真实聊天记录，二者可以相互印证。"
     ),
 }
+
+# 新契约：key 为实际启用的历史来源集合。
+# 三个既有组合的文案与上方逐字一致，新增组合走下面的通用生成逻辑。
+CONTEXT_PROMPTS_BY_SOURCES: dict[frozenset, str] = {
+    frozenset({"conversation"}): CONTEXT_PROMPTS["conversation_history"],
+    frozenset({"platform_history"}): CONTEXT_PROMPTS["platform_message_history"],
+    frozenset({"conversation", "platform_history"}): CONTEXT_PROMPTS["hybrid"],
+}
+
+# 单个来源的说明句，供未预置的组合拼接使用。
+SOURCE_REFERENCE_LINES: dict[str, str] = {
+    "platform_history": (
+        "- 你会看到一份真实聊天记录清单，按时间从旧到新排列，"
+        "格式为「时间 发送者: 内容」。"
+    ),
+    "conversation": "- 你会看到你与此前对话对象之间的对话历史。",
+}
+
+# 参与注入的历史类来源：能给出说明句的来源都算，新增来源只需补一行文案。
+# 从文案表自身推导，避免白名单与文案表两处漂移导致新来源被静默过滤。
+REFERENCE_SOURCES: frozenset[str] = frozenset(SOURCE_REFERENCE_LINES)
+
+
+def build_context_reference_text(source_names, context_source_mode: str = "") -> str:
+    """按启用的历史来源生成「你在参考什么」段落。
+
+    模式是既有三值时优先取预置文案，保证旧口径逐字不变（即使流水为空、
+    实际回退到对话历史，也仍沿用该模式原本的说明）；只有新模式才按
+    实际启用的来源拼接，因此新增模式无需再改文案表。
+    """
+    if context_source_mode in CONTEXT_PROMPTS:
+        return CONTEXT_PROMPTS[context_source_mode]
+
+    names = [name for name in (source_names or ()) if name in REFERENCE_SOURCES]
+    if not names:
+        return ""
+
+    preset = CONTEXT_PROMPTS_BY_SOURCES.get(frozenset(names))
+    if preset is not None:
+        return preset
+
+    lines = [
+        SOURCE_REFERENCE_LINES[name] for name in names if name in SOURCE_REFERENCE_LINES
+    ]
+    if not lines:
+        return ""
+    if len(lines) == 1:
+        return f"[你在参考什么]\n{lines[0]}"
+    return "[你在参考什么]\n- 你同时拥有多种参考材料，它们可以相互印证。\n" + "\n".join(
+        lines
+    )
+
 
 # ----------------------------------------------------------------------
 # 后置契约：输出风格（可被用户自定义格式替换）
@@ -194,18 +246,24 @@ OUTPUT_CONTRACT = STYLE_CONTRACT
 def build_scene_blocks(
     session_type: str,
     context_source_mode: str,
+    source_names=None,
 ) -> list[dict[str, Any]]:
     """构建场景层提示块。
 
     Args:
         session_type: friend / group，其它值按中性场景处理。
         context_source_mode: platform_message_history / conversation_history / hybrid。
+        source_names: 实际启用的来源名集合。给出时按集合生成参考说明，
+            未给出时回落到按 mode 取预置文案（预览等只知模式的调用方）。
 
     Returns:
         提示块列表，每项含 role / text / source。
     """
     scene_text = SCENE_PROMPTS.get(session_type, SCENE_PROMPT_FALLBACK)
-    context_text = CONTEXT_PROMPTS.get(context_source_mode, "")
+    if source_names is None:
+        context_text = CONTEXT_PROMPTS.get(context_source_mode, "")
+    else:
+        context_text = build_context_reference_text(source_names, context_source_mode)
 
     blocks: list[dict[str, Any]] = []
     scene = _join([scene_text, context_text])
@@ -306,6 +364,7 @@ def build_prompt_layers(
     *,
     custom_style: str = "",
     tool_enabled: bool = False,
+    source_names=None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """返回 (前置层, 后置层) 两段。
 
@@ -314,10 +373,12 @@ def build_prompt_layers(
 
     分成两段返回，调用方在中间插入用户模板即可，不会摆错位置。
     用户模板紧贴生成点：模型对末尾注意力最强，任务放中间会被约束段冲淡。
+
+    source_names 给出时，参考说明按实际启用的来源集合生成。
     """
     head = build_semantic_blocks()
     tail: list[dict[str, Any]] = []
-    tail.extend(build_scene_blocks(session_type, context_source_mode))
+    tail.extend(build_scene_blocks(session_type, context_source_mode, source_names))
     tail.extend(build_style_blocks(custom_style=custom_style))
     tail.extend(build_tool_blocks(tool_enabled=tool_enabled))
     tail.extend(build_safety_blocks(tool_enabled=tool_enabled))
@@ -338,6 +399,10 @@ def build_output_blocks(
 __all__ = [
     "CONTRACT_VERSION",
     "CONTEXT_PROMPTS",
+    "CONTEXT_PROMPTS_BY_SOURCES",
+    "REFERENCE_SOURCES",
+    "SOURCE_REFERENCE_LINES",
+    "build_context_reference_text",
     "INSTRUCTION_HEADER",
     "OUTPUT_CONTRACT",
     "ROLE_CONTRACT",

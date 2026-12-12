@@ -24,6 +24,7 @@ from astrbot.api import logger
 
 from ....utils.time_utils import format_current_time
 from ...adapters.astrbot_tool import TOOL_LOOP_SUPPORTED
+from ...domain.context_block import BlockKind
 from ...domain.domain_enums import HookPoint, StageResult
 from ...domain.prompt_block import PromptBlock
 from ...domain.prompt_contract import (
@@ -69,16 +70,26 @@ class PromptStage(BaseStage):
         context_settings = session_config.get("context_settings") or {}
         source_mode = str(context_settings.get("source_mode") or "")
         platform_history_count = self._platform_history_count(ctx)
+        # 按上下文阶段实际启用的来源推导能力与场景说明。
+        source_names = self._source_names(ctx)
+
+        # 运行时事实由 CONTEXT 阶段的 RUNTIME_FACT 来源产出；
+        # 缺失时才回落到 ctx 上的同名字段，两条路径取值同源。
+        facts = getattr(ctx, "runtime_facts", {}) or {}
+        if facts.get("session_type"):
+            session_type = str(facts["session_type"])
+        unanswered_count = int(facts.get("unanswered_count", ctx.unanswered_count) or 0)
 
         capabilities = build_capabilities(
             session_type=session_type,
             source_mode=source_mode,
             platform_history_count=platform_history_count,
             conversation_history_count=self._conversation_history_count(ctx),
+            source_names=source_names,
         )
         values = {
             PLACEHOLDER_CURRENT_TIME: format_current_time(plugin.timezone),
-            PLACEHOLDER_UNANSWERED_COUNT: str(ctx.unanswered_count),
+            PLACEHOLDER_UNANSWERED_COUNT: str(unanswered_count),
             PLACEHOLDER_CONVERSATION_TYPE: conversation_type_label(session_type),
         }
         # 流水正文由 CONTEXT 阶段单独注入，这里必须给出流水时间占位符的取值：
@@ -128,6 +139,7 @@ class PromptStage(BaseStage):
             source_mode,
             custom_style=custom_style,
             tool_enabled=tool_enabled,
+            source_names=source_names,
         )
         self._append_layers(ctx, head_layers)
 
@@ -167,8 +179,9 @@ class PromptStage(BaseStage):
         extra_parts = plugin.llm_service.build_extra_content_parts(
             platform_context=ctx.platform_context,
             prompt_template=raw_template_text,
-            unanswered_count=ctx.unanswered_count,
+            unanswered_count=unanswered_count,
             session_config=session_config,
+            temp_references=self._temp_references(ctx),
         )
         for part in extra_parts:
             ctx.prompts.add_extra(part, source=self.name)
@@ -281,6 +294,27 @@ class PromptStage(BaseStage):
                     metadata=dict(layer.get("metadata") or {}),
                 )
             )
+
+    @staticmethod
+    def _source_names(ctx) -> list[str]:
+        """上下文阶段实际启用的来源名，供场景说明与能力判定使用。"""
+        return list(getattr(getattr(ctx, "contexts", None), "sources_meta", {}) or {})
+
+    @staticmethod
+    def _temp_references(ctx) -> list[str]:
+        """本次装配出的全部临时参考文本，按来源顺序排列。
+
+        必须走 contexts.merged 而不是单个 platform_context：
+        多个临时来源时后者只反映拼接结果，无法区分来源边界。
+        """
+        contexts = getattr(ctx, "contexts", None)
+        if contexts is None:
+            return []
+        return [
+            block.content
+            for block in contexts.merged(BlockKind.TEMP_REFERENCE)
+            if isinstance(block.content, str) and block.content.strip()
+        ]
 
     @staticmethod
     def _conversation_history_count(ctx) -> int:

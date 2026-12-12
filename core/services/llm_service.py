@@ -96,11 +96,24 @@ class LlmService:
         prompt_template: str,
         unanswered_count: int,
         session_config: dict | None = None,
+        temp_references: list | None = None,
     ) -> list:
-        """构建追加在本轮用户消息之后的临时内容块列表。"""
+        """构建追加在本轮用户消息之后的临时内容块列表。
+
+        temp_references 给出时按来源逐个注入（多来源不会互相覆盖）；
+        未给出时退回单段 platform_context，保持旧调用契约可用。
+        """
         parts: list = []
-        if platform_context:
-            part = self.plugin.context_service.make_temp_text_part(platform_context)
+        if temp_references is None:
+            texts = [platform_context] if platform_context else []
+        else:
+            texts = [
+                str(text)
+                for text in temp_references
+                if isinstance(text, str) and text.strip()
+            ]
+        for text in texts:
+            part = self.plugin.context_service.make_temp_text_part(text)
             if part is not None:
                 parts.append(part)
 

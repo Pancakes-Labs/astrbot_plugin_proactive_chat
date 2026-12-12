@@ -15,6 +15,8 @@ import re
 from dataclasses import dataclass, field
 from typing import Any
 
+from .context_source import resolve_mode_set
+
 PLACEHOLDER_CURRENT_TIME = "{{current_time}}"
 PLACEHOLDER_UNANSWERED_COUNT = "{{unanswered_count}}"
 PLACEHOLDER_PLATFORM_HISTORY_LINES = "{{platform_history_lines}}"
@@ -278,19 +280,30 @@ def build_capabilities(
     source_mode: str = "",
     platform_history_count: int = 0,
     conversation_history_count: int = 0,
+    source_names=None,
 ) -> dict[str, bool]:
     """由运行时事实推导能力集。
 
     平台流水能力必须同时要求「模式需要流水」与「确实有记录」：
     用户可能开了 platform_message_history，但群聊刚建立时流水为空，
     此时流水相关占位符仍应判定为不可用。
+
+    source_names 给出时按实际启用的来源集合判定，否则回落到按 mode 判定。
     """
-    has_platform = source_mode in {"platform_message_history", "hybrid"} and (
-        platform_history_count > 0
-    )
-    has_conversation = source_mode in {"conversation_history", "hybrid"} and (
-        conversation_history_count > 0
-    )
+    if source_names is None:
+        names = set(resolve_mode_set(source_mode, session_type))
+        # 旧语义只关心两个历史来源，人格与运行时事实不参与能力判定。
+        names.discard("persona")
+        names.discard("runtime_fact")
+    else:
+        names = {
+            name
+            for name in source_names
+            if name in {"conversation", "platform_history"}
+        }
+
+    has_platform = "platform_history" in names and platform_history_count > 0
+    has_conversation = "conversation" in names and conversation_history_count > 0
     return {
         CAP_TIME: True,
         CAP_UNANSWERED: True,
