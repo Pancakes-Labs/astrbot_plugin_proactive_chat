@@ -12,6 +12,7 @@ from .context.conversation_source import ConversationSourceFeature
 from .deliberate.tool_loop import ToolLoopFeature
 from .deliver.split_delivery import SplitDeliveryFeature
 from .gating_feature import GatingFeature
+from .mute_feature import MuteFeature
 from .prompt.prompt_stage import PromptFeature
 from .prompt.single_prompt import SinglePromptFeature
 from .record.history_writer import HistoryWriterFeature
@@ -28,6 +29,8 @@ def build_default_features(orchestrator: Any) -> list:
         按默认顺序排列的 Feature 列表。
     """
     return [
+        # 静默闸门必须排在默认准入之前：静默是更强的阻断理由。
+        MuteFeature(orchestrator),
         GatingFeature(orchestrator),
         ConversationSourceFeature(orchestrator),
         # PROMPT 在前拼好提示词，DELIBERATE 只负责调用模型。
