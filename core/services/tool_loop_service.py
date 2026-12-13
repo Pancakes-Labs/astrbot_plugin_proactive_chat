@@ -24,6 +24,12 @@ from ..adapters.astrbot_tool import (
 from ..domain.llm_failure import FailureKind
 from ..domain.llm_outcome import LlmOutcome
 from ..domain.model_scene import ModelScene
+from ..domain.schedule_band import (
+    normalize_band,
+    parse_band_tag,
+    parse_band_tag_attempted,
+    strip_band_from_chain,
+)
 from ..domain.tool_collection import EmitCollector
 from ..domain.tool_markup_cleaner import clean_chain_components, clean_llm_text
 from ..domain.tool_policy import MODE_OFF, ToolPolicy
@@ -543,18 +549,41 @@ class ToolLoopService:
             else (result.completion_text if result else "")
         )
 
+        band = ""
+        band_source = ""
+        band_attempted = parse_band_tag_attempted(text)
         if collector.has_content:
             # 收集到的组件要在进入投递链前清洗一次。
             chain = clean_chain_components(
                 list(collector.components), extract_payload=True
             )
             body_text = ""
+            # 调度标签可能落在组件文本里，必须在判定「是否为空」之前剥离：
+            # 一个只含标签的组件剥离后会变空，不剥就会被当成有效内容发出去。
+            if not band_attempted:
+                band_attempted = any(
+                    parse_band_tag_attempted(str(getattr(comp, "text", "") or ""))
+                    for comp in chain
+                )
+            chain, band = strip_band_from_chain(chain)
+            if band:
+                band_source = "text_tag"
+            # 交付走代理工具时，模型仍可能把标签写在 completion_text 末尾。
+            # 正文不参与投递，但标签必须采纳，否则工具模式永远拿不到档位。
+            if not band:
+                _, text_band = parse_band_tag(text)
+                if text_band:
+                    band = text_band
+                    band_source = "text_tag"
             if not chain:
                 logger.warning("[主动消息] 收集到的组件清洗后为空喵。")
                 return None
         elif text and expose_send_tool:
             # 未挂载代理发送工具时，不能当作投递内容。
             cleaned = clean_llm_text(text, extract_payload=True)
+            cleaned, band = parse_band_tag(cleaned)
+            if band:
+                band_source = "text_tag"
             if not cleaned:
                 logger.warning("[主动消息] 工具循环正文清洗后为空喵。")
                 return None
@@ -569,6 +598,12 @@ class ToolLoopService:
             )
             return None
 
+        # 文本通道没取到档位时才回落到工具调用轨迹。
+        # 当前未挂载名为 schedule_next 的工具，这条路径仅作为未来兼容点保留。
+        if not band:
+            band = self._band_from_tool_calls(collector)
+            if band:
+                band_source = "tool_call"
         return LlmOutcome(
             text=body_text,
             chain=chain,
@@ -580,7 +615,35 @@ class ToolLoopService:
             model=str(getattr(candidate, "model", "") or "") if candidate else "",
             fallback_index=max(int(getattr(candidate, "index", 0) or 0), 0),
             failures=list(failures),
+            next_band=band,
+            band_source=band_source,
+            band_attempted=band_attempted,
         )
+
+    @staticmethod
+    def _band_from_tool_calls(collector: Any) -> str:
+        """从工具调用轨迹里读取模型选定的档位。
+
+        工具调用的参数形态随 Provider 而异（dict / JSON 字符串），
+        逐个探测，取第一个能解析出合法档位的值。
+        """
+        import json
+
+        for record in getattr(collector, "tool_calls", None) or []:
+            if str(getattr(record, "name", "") or "") != "schedule_next":
+                continue
+            args = getattr(record, "arguments", None)
+            if isinstance(args, str):
+                try:
+                    args = json.loads(args)
+                except (TypeError, ValueError):
+                    continue
+            if not isinstance(args, dict):
+                continue
+            band = normalize_band(args.get("band") or args.get("next_band"))
+            if band:
+                return band
+        return ""
 
     @staticmethod
     def _fill_trace(
