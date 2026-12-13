@@ -284,12 +284,33 @@
             ? Math.max(0, windowSeconds - remainingSeconds)
             : 0;
 
-        // 发送延迟取配置项口径，与配置页「最短/最长发送延迟」文案对齐。
+        // 发送延迟口径按本轮实际生效的区间展示。
+        // 智能调度下 min/max 取自档位取样值（两者相等），不能再展示全局区间，
+        // 否则卡片显示的 30-600 分钟会与真实行为不符。
         const minMinutes = Number(job.schedule_min_interval_minutes) || 0;
         const maxMinutes = Number(job.schedule_max_interval_minutes) || 0;
-        const intervalText = (minMinutes > 0 && maxMinutes > 0)
-            ? `${minMinutes} - ${maxMinutes} 分钟`
-            : (minMinutes > 0 ? `${minMinutes} 分钟` : (maxMinutes > 0 ? `${maxMinutes} 分钟` : '未配置'));
+        const bandLabel = String(job.last_schedule_band_label || '').trim();
+        const bandKey = String(job.last_schedule_band || '').trim();
+        let intervalText;
+        if (bandKey === 'silence') {
+            intervalText = '不排期（静默）';
+        } else if (minMinutes > 0 && maxMinutes > 0 && minMinutes === maxMinutes) {
+            // 档位取样后上下界相等：直接给实际值，避免看起来像区间。
+            intervalText = `${minMinutes} 分钟`;
+        } else if (minMinutes > 0 && maxMinutes > 0) {
+            intervalText = `${minMinutes} - ${maxMinutes} 分钟`;
+        } else if (minMinutes > 0) {
+            intervalText = `${minMinutes} 分钟`;
+        } else if (maxMinutes > 0) {
+            intervalText = `${maxMinutes} 分钟`;
+        } else {
+            intervalText = '未配置';
+        }
+        // 档位行：random 策略下不参与取样，需与「未记录」区分开。
+        let bandText = '未参与（随机间隔）';
+        if (job.schedule_strategy === 'band') {
+            bandText = bandLabel || '未记录（本轮为随机间隔）';
+        }
 
         // 免打扰支持多时段：拆分后逐段格式化，非法片段原样展示便于排查配置错误。
         // 开关关闭时统一显示「未启用」，避免与时段配置产生歧义。
@@ -341,6 +362,8 @@
             unansweredIsLimited: unansweredSpec.isLimited,
             unansweredIsWarning: unansweredSpec.isWarning,
             intervalText: intervalText,
+            bandText: bandText,
+            bandParseFailures: Number(job.band_parse_failures) || 0,
             quietText: quietText,
             promptPresetPicked: presetSpec.picked,
             promptPresetName: presetSpec.name,
