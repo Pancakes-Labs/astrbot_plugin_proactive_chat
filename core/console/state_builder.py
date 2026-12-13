@@ -25,6 +25,7 @@ from ..domain.config_keys import (
     STARTUP_CHECK_SETTINGS_KEY,
 )
 from ..domain.model_scene import MODEL_KEY, PROVIDER_ID_KEY, SCENES_KEY, ModelScene
+from ..domain.schedule_band import band_label, resolve_strategy
 
 
 class StateBuilder:
@@ -565,6 +566,7 @@ class StateBuilder:
             session_data = plugin.session_data.get(session_id, {})
             session_config = plugin.config_service.get_session_config(session_id) or {}
             schedule_settings = session_config.get("schedule_settings", {})
+            last_band = str(session_data.get("last_schedule_band") or "")
             context_settings = session_config.get(CONTEXT_SETTINGS_KEY, {})
             auto_trigger_settings = session_config.get(STARTUP_CHECK_SETTINGS_KEY, {})
             jobs.append(
@@ -600,6 +602,13 @@ class StateBuilder:
                     ),
                     "last_schedule_random_interval_seconds": session_data.get(
                         "last_schedule_random_interval_seconds"
+                    ),
+                    # 档位中文标签由后端下发。
+                    "last_schedule_band": last_band,
+                    "last_schedule_band_label": band_label(last_band),
+                    "schedule_strategy": resolve_strategy(schedule_settings),
+                    "band_parse_failures": int(
+                        session_data.get("band_parse_failures", 0) or 0
                     ),
                     "schedule_min_interval_minutes": schedule_settings.get(
                         "min_delay_minutes"
