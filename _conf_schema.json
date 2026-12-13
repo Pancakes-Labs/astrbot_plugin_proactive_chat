@@ -470,6 +470,57 @@
                 "type": "object",
                 "hint": "这里是唯一决定「什么时候真正发出去」的配置组。「启动检测」和「群聊沉默」只负责决定何时开始安排，不决定发送时刻。",
                 "items": {
+                    "strategy": {
+                        "description": "调度模式",
+                        "type": "string",
+                        "options": [
+                            "random",
+                            "band"
+                        ],
+                        "labels": [
+                            "随机间隔（旧行为）",
+                            "模型自报档位（智能）"
+                        ],
+                        "default": "random",
+                        "hint": "随机间隔：在最短～最长之间随机取一个值，行为与旧版本一致。模型自报档位：模型在生成主动消息时顺带选择下次间隔档位，并且模型可以决定是否继续进行下次主动消息。需要模型遵守输出协议，若未按格式输出标签，会自动回退到随机间隔。"
+                    },
+                    "bands": {
+                        "description": "档位区间（分钟）",
+                        "type": "object",
+                        "hint": "仅在调度模式为模型自报档位时生效。模型只负责选择档位，具体发送时刻由插件在对应区间内随机取样，避免每次都卡在边界。",
+                        "items": {
+                            "urgent": {
+                                "description": "极短：临时离开",
+                                "type": "string",
+                                "default": "0-5",
+                                "hint": "格式为「最小-最大」分钟，例如 0-5。实际发送时刻会在此区间内随机取值。"
+                            },
+                            "short": {
+                                "description": "较短：一小段空档",
+                                "type": "string",
+                                "default": "5-15",
+                                "hint": "格式为「最小-最大」分钟。"
+                            },
+                            "mid": {
+                                "description": "中等：吃饭、办事",
+                                "type": "string",
+                                "default": "15-60",
+                                "hint": "格式为「最小-最大」分钟。"
+                            },
+                            "long": {
+                                "description": "较长：上课、在外面",
+                                "type": "string",
+                                "default": "60-180",
+                                "hint": "格式为「最小-最大」分钟。"
+                            },
+                            "rest": {
+                                "description": "很长：睡觉、很久不回来",
+                                "type": "string",
+                                "default": "180-720",
+                                "hint": "格式为「最小-最大」分钟。"
+                            }
+                        }
+                    },
                     "min_delay_minutes": {
                         "description": "最短发送延迟（分钟）",
                         "type": "int",
