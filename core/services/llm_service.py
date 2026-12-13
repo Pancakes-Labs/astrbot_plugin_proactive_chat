@@ -6,11 +6,12 @@
 from __future__ import annotations
 
 import asyncio
+from datetime import datetime
 from typing import Any
 
 from astrbot.api import logger
 
-from ...utils.time_utils import format_current_time
+from ...utils.time_utils import format_current_time, format_relative_age
 from ..adapters.astrbot_event import dispatch_event_hook
 from ..adapters.astrbot_provider import build_provider_request, invoke_provider
 from ..domain import prompt_contract
@@ -19,6 +20,8 @@ from ..domain.model_scene import ModelScene
 from ..domain.prompt_placeholders import (
     PLACEHOLDER_CONVERSATION_TYPE,
     PLACEHOLDER_CURRENT_TIME,
+    PLACEHOLDER_LAST_BAND_LABEL,
+    PLACEHOLDER_SILENCE_DURATION,
     PLACEHOLDER_UNANSWERED_COUNT,
     build_capabilities,
     contains_placeholder,
@@ -31,6 +34,7 @@ from ..domain.prompt_templates import (
     resolve_active_prompt,
     session_type_of,
 )
+from ..domain.schedule_band import STRATEGY_BAND, band_label, resolve_strategy
 from ..domain.tool_markup_cleaner import clean_llm_text
 from .model_router import RETRY_BACKOFF_SECONDS, ModelCandidate, ModelRouter
 
@@ -240,15 +244,43 @@ class LlmService:
             # 兜底渲染与 PROMPT 阶段保持一致：统一走能力感知消解，
             # 不可用占位符按规格降级，不让模型读到任何字面标记。
             context_settings = session_config.get("context_settings") or {}
+            # 调度协议与 PROMPT 阶段同步
+            schedule_protocol = (
+                resolve_strategy(session_config.get("schedule_settings") or {})
+                == STRATEGY_BAND
+            )
+            placeholder_values = {
+                PLACEHOLDER_CURRENT_TIME: format_current_time(plugin.timezone),
+                PLACEHOLDER_UNANSWERED_COUNT: str(unanswered_count),
+                PLACEHOLDER_CONVERSATION_TYPE: conversation_type_label(session_type),
+            }
+            # 与 PROMPT 阶段一致：这两个值与调度策略无关，能力恒为真。
+            # 不填值解析器会保留字面量，模型会直接读到标记。
+            last_time = 0.0
+            try:
+                last_time = float(plugin.last_message_times.get(session_id, 0) or 0)
+            except (TypeError, ValueError):
+                last_time = 0.0
+            # format_relative_age 不接受 float 时间戳，必须先转 datetime。
+            placeholder_values[PLACEHOLDER_SILENCE_DURATION] = (
+                format_relative_age(
+                    datetime.fromtimestamp(last_time, plugin.timezone),
+                    plugin.timezone,
+                )
+                if last_time > 0
+                else "未知"
+            )
+            payload = plugin.session_data.get(session_id)
+            last_band = (
+                str(payload.get("last_schedule_band") or "")
+                if isinstance(payload, dict)
+                else ""
+            )
+            if last_band:
+                placeholder_values[PLACEHOLDER_LAST_BAND_LABEL] = band_label(last_band)
             rendered = resolve_placeholders(
                 motivation_template,
-                values={
-                    PLACEHOLDER_CURRENT_TIME: format_current_time(plugin.timezone),
-                    PLACEHOLDER_UNANSWERED_COUNT: str(unanswered_count),
-                    PLACEHOLDER_CONVERSATION_TYPE: conversation_type_label(
-                        session_type
-                    ),
-                },
+                values=placeholder_values,
                 capabilities=build_capabilities(
                     session_type=session_type,
                     source_mode=str(context_settings.get("source_mode") or ""),
@@ -266,6 +298,7 @@ class LlmService:
                 str(context_settings.get("source_mode") or ""),
                 custom_style=custom_style,
                 tool_enabled=tool_enabled,
+                schedule_protocol=schedule_protocol,
             )
             head_text = "\n\n".join(
                 str(item.get("text") or "") for item in head_layers if item.get("text")
@@ -287,6 +320,11 @@ class LlmService:
                 for item in tail_layers
                 if item.get("source", "").endswith(":tool") and item.get("text")
             )
+            schedule_text = "\n\n".join(
+                str(item.get("text") or "")
+                for item in tail_layers
+                if item.get("source", "").endswith(":schedule") and item.get("text")
+            )
             safety_text = "\n\n".join(
                 str(item.get("text") or "")
                 for item in tail_layers
@@ -301,6 +339,7 @@ class LlmService:
                     style_text,
                     tool_text,
                     instruction_text,
+                    schedule_text,
                     safety_text,
                 )
                 if part
