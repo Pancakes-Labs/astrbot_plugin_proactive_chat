@@ -763,9 +763,18 @@ class ApiRoutes:
                     status_code=400,
                 )
 
-            await plugin.scheduler_service.schedule_next_chat_and_save(
+            scheduled = await plugin.scheduler_service.schedule_next_chat_and_save(
                 normalized, reset_counter=False
             )
+            if not scheduled:
+                return JSONResponse(
+                    {
+                        "ok": False,
+                        "session": normalized,
+                        "error": "会话处于静默态或插件正在终止，未能重新调度",
+                    },
+                    status_code=409,
+                )
             await _broadcast_web_update("jobs")
             return {
                 "ok": True,
