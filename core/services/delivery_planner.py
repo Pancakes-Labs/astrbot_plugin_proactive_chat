@@ -33,7 +33,7 @@ from ..domain.media_policy import (
     media_type_of,
     text_of,
 )
-from ..domain.schedule_band import strip_band_tag
+from ..domain.schedule_band import strip_band_from_chain, strip_band_tag
 from ..domain.tool_markup_cleaner import clean_chain_components
 
 # TTS 与图文的发送顺序
@@ -162,8 +162,8 @@ class DeliveryPlanner:
     def assemble_base_components(self, text: str, initial_chain: list | None) -> list:
         """组装发送前的组件列表：链里没有文本时补到开头。
 
-        送出的文本必须再剥一次调度标签：生成阶段已剥离，但装饰钩子可能
-        把原始文本重新注入，投递前是最后一道防线。
+        送出的文本再剥一次调度标签：生成阶段已剥离，但上游可能把原始文本
+        重新注入。装饰钩子的注入在本方法之后处理。
         """
         base: list = list(initial_chain) if initial_chain else []
         text_value = strip_band_tag(text or "").strip()
@@ -270,6 +270,9 @@ class DeliveryPlanner:
             plan.blocked_reason = "decorated_chain_empty"
             plan.warnings.append("decorated_chain_empty")
             return plan
+
+        # 装饰钩子可能把调度标签重新注入文本组件：整链剥离一次。
+        decorated, _ = strip_band_from_chain(decorated)
 
         # 2) 类型化清洗：钩子可能注入带标记的文本组件。
         decorated = clean_chain_components(decorated, extract_payload=True)
