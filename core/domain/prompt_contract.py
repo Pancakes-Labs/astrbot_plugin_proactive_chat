@@ -403,13 +403,25 @@ def build_schedule_blocks(
     ]
 
 
-def build_safety_blocks(*, tool_enabled: bool = False) -> list[dict[str, Any]]:
+# 开启调度协议时给安全约束补的例外条款。
+SCHEDULE_TAG_ALLOWANCE = (
+    '\n4. 例外：调度协议要求的 <next band="档位"/> 标签属于允许的输出格式，'
+    "请按调度协议输出；其它工具调用标记与特殊标记仍按上文禁止。"
+)
+
+
+def build_safety_blocks(
+    *, tool_enabled: bool = False, schedule_protocol: bool = False
+) -> list[dict[str, Any]]:
     """构建安全约束块，永远追加在最后且不可被覆盖。
 
     tool_enabled 决定工具条款：关闭时禁止调用工具，开启时允许原生调用
     但仍禁止文本形式的标记泄漏。
+    schedule_protocol 开启时明确放行调度标签，避免与调度协议自相矛盾。
     """
     text = SAFETY_CONTRACT_TOOL_MODE if tool_enabled else SAFETY_CONTRACT
+    if schedule_protocol:
+        text = text + SCHEDULE_TAG_ALLOWANCE
     if not text.strip():
         return []
     return [
@@ -455,7 +467,11 @@ def build_prompt_layers(
             schedule_protocol=schedule_protocol, tool_enabled=tool_enabled
         )
     )
-    tail.extend(build_safety_blocks(tool_enabled=tool_enabled))
+    tail.extend(
+        build_safety_blocks(
+            tool_enabled=tool_enabled, schedule_protocol=schedule_protocol
+        )
+    )
     return head, tail
 
 
@@ -472,7 +488,9 @@ def build_output_blocks(
         + build_schedule_blocks(
             schedule_protocol=schedule_protocol, tool_enabled=tool_enabled
         )
-        + build_safety_blocks(tool_enabled=tool_enabled)
+        + build_safety_blocks(
+            tool_enabled=tool_enabled, schedule_protocol=schedule_protocol
+        )
     )
 
 
