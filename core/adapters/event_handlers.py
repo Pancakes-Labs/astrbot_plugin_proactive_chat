@@ -108,11 +108,20 @@ class EventHandlers:
             # 真实用户发言后计数重新有意义：必须在会话是否启用的检查之前
             # 完成归零与清标记；归零与清标记必须立即落盘。
             friend_cleared = friend_payload.pop(UNTRUSTED_MARK_KEY, None) is not None
+            need_save = False
             if friend_payload.get("unanswered_count", 0) != 0 or friend_cleared:
                 friend_payload["unanswered_count"] = 0
-                await self.plugin.storage_service.save_data()
+                need_save = True
             elif mute_cleared:
-                await self.plugin.storage_service.save_data()
+                need_save = True
+            if need_save:
+                try:
+                    await self.plugin.storage_service.save_data()
+                except Exception as e:
+                    # 持久化失败不能阻断后续重排，内存态已经是最新的。
+                    logger.warning(
+                        f"[主动消息] 保存用户消息状态失败，仍继续重排喵: {e}"
+                    )
 
         auto_trigger_cancelled = (
             await self.plugin.scheduler_service.cancel_all_related_auto_triggers(
