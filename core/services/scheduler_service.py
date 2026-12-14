@@ -22,6 +22,7 @@ from ..domain.config_keys import (
     STARTUP_CHECK_SETTINGS_KEY,
 )
 from ..domain.schedule_band import (
+    BAND_SILENCE,
     STRATEGY_BAND,
     band_interval_seconds,
     is_random_band,
@@ -225,11 +226,6 @@ class SchedulerService:
             return False
 
         check_time = current_time if current_time is not None else time.time()
-        # 静默期没有 next_trigger_time，但会话确实处于已安排状态，
-        # 靠用户下次发言解除，不能当成可重新排期的自由会话。
-        if self.is_muted(session_info, check_time):
-            return True
-
         next_trigger = session_info.get("next_trigger_time")
         if not isinstance(next_trigger, (int, float)):
             return False
@@ -295,6 +291,10 @@ class SchedulerService:
             if key in session_info:
                 del session_info[key]
                 changed = True
+        # 静默档位是静默态的一部分：解除静默后不能再残留。
+        if str(session_info.get("last_schedule_band") or "") == BAND_SILENCE:
+            session_info.pop("last_schedule_band", None)
+            changed = True
         return changed
 
     def clear_session_schedule_state(
@@ -304,6 +304,7 @@ class SchedulerService:
         keep_unanswered_count: bool = True,
         keep_last_message_time: bool = True,
         keep_self_id: bool = True,
+        keep_mute: bool = False,
     ) -> bool:
         """清理会话上的调度持久化字段，避免残留幽灵任务状态。"""
         session_info = self.plugin.session_data.get(session_id)
@@ -317,6 +318,9 @@ class SchedulerService:
             protected_keys.add("last_message_time")
         if keep_self_id:
             protected_keys.add("self_id")
+        if keep_mute:
+            # 故障恢复不应撤销已生效的静默，只清排期字段。
+            protected_keys.update(("mute_mode", "mute_until", "mute_reason"))
 
         schedule_keys = {
             "next_trigger_time",
@@ -333,6 +337,9 @@ class SchedulerService:
             "mute_until",
             "mute_reason",
             "last_schedule_band",
+            # 协议遵循计数也是调度态，切换随机模式后不应继续告警。
+            "band_parse_failures",
+            "band_compliance_ok",
         }
 
         changed = False
@@ -796,6 +803,12 @@ class SchedulerService:
             band = ""
             if resolve_strategy(schedule_conf) == STRATEGY_BAND:
                 band = str(reset_payload.get("last_schedule_band") or "")
+                if band == BAND_SILENCE:
+                    # 静默档位不参与取样，按随机兜底处理。
+                    band = ""
+            if not band:
+                # 回退随机时清掉旧档位，避免卡片与历史占位符继续引用它。
+                reset_payload.pop("last_schedule_band", None)
 
             (
                 run_date,
@@ -941,9 +954,16 @@ class SchedulerService:
             )
 
             # 结束计时器是人工操作：静默态一并解除。
+            mute_snapshot: dict[str, Any] = {}
             if can_reschedule:
                 async with plugin.data_lock:
                     payload = plugin.session_data.get(normalized_session_id)
+                    if isinstance(payload, dict):
+                        mute_snapshot = {
+                            key: payload.get(key)
+                            for key in ("mute_mode", "mute_until", "mute_reason")
+                            if key in payload
+                        }
                     if self.clear_mute(payload):
                         logger.info(
                             f"[主动消息] Web 端结束计时器时已解除 {plugin.session_service.get_session_log_str(normalized_session_id, session_config)} 的静默态喵。"
@@ -961,6 +981,13 @@ class SchedulerService:
                     logger.error(
                         f"[主动消息] 结束计时器时登记后续任务失败，保留原计时器喵: {e}"
                     )
+                    if mute_snapshot:
+                        # 排期失败时恢复原静默，避免操作失败却把静默丢掉。
+                        async with plugin.data_lock:
+                            payload = plugin.session_data.get(normalized_session_id)
+                            if isinstance(payload, dict):
+                                payload.update(mute_snapshot)
+                                await plugin.storage_service.save_data()
                     return {"ok": False, "reason": "reschedule_failed"}
 
             # 只结束其中之一也必须摘掉另一类计时器：
@@ -1014,15 +1041,6 @@ class SchedulerService:
             reset_done = False
             # 未显式指定类型时，只重置真实存在的那一类，凭空造计时器会多出卡片。
             auto_result = ""
-
-            # 重新计时是人工操作：静默态必须先解除，否则后续排期会一直被拦。
-            async with plugin.data_lock:
-                payload = plugin.session_data.get(normalized_session_id)
-                if self.clear_mute(payload):
-                    logger.info(
-                        f"[主动消息] Web 端重新计时时已解除 {plugin.session_service.get_session_log_str(normalized_session_id, session_config)} 的静默态喵。"
-                    )
-                    await plugin.storage_service.save_data()
 
             if "group_silence" in kinds:
                 has_group_timer = (
@@ -1097,6 +1115,15 @@ class SchedulerService:
                 if auto_result == "existing":
                     return {"ok": False, "reason": "already_scheduled"}
                 return {"ok": False, "reason": "no_timer_config"}
+
+            # 确认替代计时器建立成功后再解除静默，避免失败却把静默悄悄清掉。
+            async with plugin.data_lock:
+                payload = plugin.session_data.get(normalized_session_id)
+                if self.clear_mute(payload):
+                    logger.info(
+                        f"[主动消息] Web 端重新计时时已解除 {plugin.session_service.get_session_log_str(normalized_session_id, session_config)} 的静默态喵。"
+                    )
+                    await plugin.storage_service.save_data()
 
             logger.info(
                 f"[主动消息] Web 管理端已重置 {plugin.session_service.get_session_log_str(normalized_session_id, session_config)} 的计时器喵。"
