@@ -226,8 +226,8 @@ function TasksView({ onRefresh }) {
                                         {
                                             label: '调度档位',
                                             value: task.bandText,
-                                            warning: task.bandParseFailures > 0,
-                                            title: task.bandParseFailures > 0
+                                            warning: task.bandWarning,
+                                            title: task.bandWarning
                                                 ? `模型已连续 ${task.bandParseFailures} 轮输出无法解析的调度标签，当前按随机间隔排期`
                                                 : '模型本轮自报的间隔档位',
                                         },
