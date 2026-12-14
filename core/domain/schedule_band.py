@@ -14,6 +14,7 @@
 
 from __future__ import annotations
 
+import math
 import random
 import re
 from typing import Any
@@ -117,35 +118,30 @@ _BAND_ALIASES: dict[str, str] = {
     "晚安": BAND_REST,
     "睡了": BAND_REST,
     "silence": BAND_SILENCE,
-    "silent": BAND_SILENCE,
-    "none": BAND_SILENCE,
-    "mute": BAND_SILENCE,
-    "quiet": BAND_SILENCE,
-    "off": BAND_SILENCE,
-    "静默": BAND_SILENCE,
-    "沉默": BAND_SILENCE,
-    "别烦我": BAND_SILENCE,
 }
+
+# 标签名后必须是空白、/ 或 >：否则 <next-page> 这类字面文本会被误判成标签。
+_NEXT_TAG_NAME = r"<\s*next(?=[\s/>])"
 
 # 成对标签：<next band="short"></next>，模型偶尔会写成闭合形式。
 _BAND_PAIRED_RE = re.compile(
-    r"<\s*next\b[^<>]{0,120}>[^<]{0,200}<\s*/\s*next\s*>",
+    _NEXT_TAG_NAME + r"[^<>]{0,120}>[^<]{0,200}<\s*/\s*next\s*>",
     re.IGNORECASE | re.DOTALL,
 )
 
 # 单标签：<next band="short"/> 或 <next band="short">。
 # 限制标签体长度，避免畸形输出让惰性匹配退化成二次扫描。
-_BAND_OPEN_RE = re.compile(r"<\s*next\b[^<>]{0,120}/?\s*>", re.IGNORECASE)
+_BAND_OPEN_RE = re.compile(_NEXT_TAG_NAME + r"[^<>]{0,120}/?\s*>", re.IGNORECASE)
 
-# 从标签体内提取 band 属性的值。值允许带引号或不带。
+# 从标签体内提取 band 属性：属性名要有边界，完整取出再交给 normalize_band。
 _BAND_ATTR_RE = re.compile(
-    r"band\s*=\s*[\"']?\s*([A-Za-z\u4e00-\u9fff]{1,20})",
+    r"(?<![A-Za-z0-9_-])band\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s/>]+))",
     re.IGNORECASE,
 )
 
 # 被截断的开标签残片：输出在标签内部结束时不会出现闭合 >，
 # 上面的正则都命中不了，只能按「最后一个 > 之后出现 <next」识别。
-_TRUNCATED_START_RE = re.compile(r"<\s*next\b", re.IGNORECASE)
+_TRUNCATED_START_RE = re.compile(_NEXT_TAG_NAME, re.IGNORECASE)
 
 
 def normalize_band(value: Any) -> str:
@@ -188,7 +184,8 @@ def _extract_band_from_tag(tag_text: str) -> str:
     match = _BAND_ATTR_RE.search(tag_text or "")
     if match is None:
         return ""
-    return normalize_band(match.group(1))
+    value = match.group(1) or match.group(2) or match.group(3) or ""
+    return normalize_band(value)
 
 
 def _find_bands(text: str) -> list[str]:
@@ -215,17 +212,14 @@ def parse_band_tag(text: Any) -> tuple[str, str]:
         调用方应回退到随机策略。
 
     只认最后一个标签：模型偶尔会把标签重复输出，取最后一个更接近它的
-    最终结论；同时避免多标签时无法判定该信哪个。
+    最终结论；若最后一个标签值非法则返回空串回退随机，不能沿用更早的
+    已被模型替换掉的选择。
     """
     if not isinstance(text, str) or not text:
         return "", ""
 
     bands = _find_bands(text)
-    band = ""
-    for candidate in reversed(bands):
-        if candidate:
-            band = candidate
-            break
+    band = bands[-1] if bands else ""
 
     cleaned = strip_band_tag(text)
     return cleaned, band
@@ -242,6 +236,9 @@ def strip_band_tag(text: Any) -> str:
     cleaned = _BAND_PAIRED_RE.sub("", text)
     cleaned = _BAND_OPEN_RE.sub("", cleaned)
     cleaned = _strip_truncated_tag(cleaned)
+    if cleaned == text:
+        # 没有标签时原样返回。
+        return text
     return _collapse_lines(cleaned)
 
 
@@ -301,7 +298,8 @@ def strip_band_from_chain(chain: Any) -> tuple[list, str]:
             continue
 
         cleaned, comp_band = parse_band_tag(text)
-        if not band and comp_band:
+        # 组件之间同样取最后一个非空档位。
+        if comp_band:
             band = comp_band
         if not cleaned.strip():
             continue
@@ -353,27 +351,40 @@ def resolve_strategy(schedule_conf: Any) -> str:
     return STRATEGY_RANDOM
 
 
-def _as_minutes(value: Any, default: int) -> int:
-    """把配置值转成分钟数（非负整数）。"""
+def _parse_minutes(value: Any) -> int | None:
+    """把单个端点解析为非负分钟数；无法解析或非有限值时返回 None。"""
     try:
-        parsed = int(float(value))
+        number = float(value)
     except (TypeError, ValueError):
-        return default
+        return None
+    if not math.isfinite(number):
+        return None
+    try:
+        parsed = int(number)
+    except (TypeError, ValueError, OverflowError):
+        return None
     return max(parsed, 0)
 
 
 def _parse_range(value: Any) -> tuple[int, int] | None:
-    """解析单档区间，支持 "0-5" / [0, 5] / {"min":0,"max":5} 三种写法。"""
+    """解析单档区间，支持 "0-5" / [0, 5] / {"min":0,"max":5} 三种写法。
+
+    任一端点非法（含非有限值）时返回 None，交给上层回退默认区间。
+    """
     if isinstance(value, str):
         parts = re.split(r"[-~～—,，、]", value.strip())
         if len(parts) < 2:
             return None
-        return _as_minutes(parts[0], 0), _as_minutes(parts[1], 0)
-    if isinstance(value, (list, tuple)) and len(value) >= 2:
-        return _as_minutes(value[0], 0), _as_minutes(value[1], 0)
-    if isinstance(value, dict):
-        return _as_minutes(value.get("min"), 0), _as_minutes(value.get("max"), 0)
-    return None
+        low, high = _parse_minutes(parts[0]), _parse_minutes(parts[1])
+    elif isinstance(value, (list, tuple)) and len(value) >= 2:
+        low, high = _parse_minutes(value[0]), _parse_minutes(value[1])
+    elif isinstance(value, dict):
+        low, high = _parse_minutes(value.get("min")), _parse_minutes(value.get("max"))
+    else:
+        return None
+    if low is None or high is None:
+        return None
+    return low, high
 
 
 def resolve_bands(schedule_conf: Any) -> dict[str, tuple[int, int]]:
