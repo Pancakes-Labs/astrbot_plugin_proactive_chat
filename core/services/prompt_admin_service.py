@@ -389,6 +389,7 @@ class PromptAdminService:
         )
         schedule_protocol = (
             resolve_strategy(section.get("schedule_settings") or {}) == STRATEGY_BAND
+            and session_type == "friend"
         )
         head_layers, tail_layers = build_prompt_layers(
             session_type,
@@ -412,7 +413,6 @@ class PromptAdminService:
             (":scene", "会话场景"),
             (":style", "输出风格"),
             (":tool", "工具使用"),
-            (":schedule", "调度协议"),
         ):
             for layer in tail_layers:
                 if not str(layer.get("source", "")).endswith(suffix):
@@ -445,6 +445,19 @@ class PromptAdminService:
                     "template_name": template.get("name", ""),
                     "weight": template.get("weight"),
                     "text": rendered,
+                }
+            )
+
+        # 调度协议在用户模板之后、安全约束之前，与运行期顺序一致。
+        for layer in tail_layers:
+            if not str(layer.get("source", "")).endswith(":schedule"):
+                continue
+            sections.append(
+                {
+                    "kind": "contract",
+                    "label": "调度协议",
+                    "source": layer.get("source", ""),
+                    "text": str(layer.get("text") or ""),
                 }
             )
 

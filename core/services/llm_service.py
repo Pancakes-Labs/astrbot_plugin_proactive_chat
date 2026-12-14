@@ -244,10 +244,11 @@ class LlmService:
             # 兜底渲染与 PROMPT 阶段保持一致：统一走能力感知消解，
             # 不可用占位符按规格降级，不让模型读到任何字面标记。
             context_settings = session_config.get("context_settings") or {}
-            # 调度协议与 PROMPT 阶段同步
+            # 调度协议与 PROMPT 阶段同步：仅私聊启用
             schedule_protocol = (
                 resolve_strategy(session_config.get("schedule_settings") or {})
                 == STRATEGY_BAND
+                and session_type == "friend"
             )
             placeholder_values = {
                 PLACEHOLDER_CURRENT_TIME: format_current_time(plugin.timezone),
@@ -286,6 +287,7 @@ class LlmService:
                     source_mode=str(context_settings.get("source_mode") or ""),
                     platform_history_count=0,
                     conversation_history_count=len(history_messages or []),
+                    last_band_available=bool(last_band),
                 ),
             )
             # 兜底路径同样需要补齐语义/场景/约束三层，只有自定义模式才采用用户正文，与 PROMPT 阶段保持一致。

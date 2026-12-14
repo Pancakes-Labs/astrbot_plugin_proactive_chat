@@ -90,8 +90,12 @@ class PromptStage(BaseStage):
         unanswered_count = int(facts.get("unanswered_count", ctx.unanswered_count) or 0)
 
         # 智能调度策略下模型要自报下次档位，需要相对时间与历史档位作为依据。
+        # 群聊的排期由沉默计时器驱动，档位结果不会被消费，协议只在私聊启用。
         schedule_conf = session_config.get("schedule_settings") or {}
-        schedule_protocol = resolve_strategy(schedule_conf) == STRATEGY_BAND
+        schedule_protocol = (
+            resolve_strategy(schedule_conf) == STRATEGY_BAND
+            and session_type == "friend"
+        )
         last_band = str(facts.get("last_band") or "")
 
         capabilities = build_capabilities(
