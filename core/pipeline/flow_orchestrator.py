@@ -145,7 +145,10 @@ class FlowOrchestrator:
 
         try:
             async with plugin.data_lock:
-                if plugin.scheduler_service.clear_session_schedule_state(session_id):
+                # 故障恢复只清排期字段。
+                if plugin.scheduler_service.clear_session_schedule_state(
+                    session_id, keep_mute=True
+                ):
                     await plugin.storage_service.save_data()
         except Exception as clean_e:
             logger.debug(f"[主动消息] 清理失败任务数据时出错喵: {clean_e}")
@@ -375,6 +378,23 @@ class FlowOrchestrator:
                 session_payload = plugin.session_data.setdefault(
                     normalized_session_id, {}
                 )
+                # 本轮开始后用户是否发过言。
+                last_user_time = 0.0
+                try:
+                    last_user_time = float(
+                        plugin.last_message_times.get(normalized_session_id, 0) or 0
+                    )
+                except (TypeError, ValueError):
+                    last_user_time = 0.0
+                if last_user_time <= 0:
+                    try:
+                        last_user_time = float(
+                            session_payload.get("last_message_time", 0) or 0
+                        )
+                    except (TypeError, ValueError):
+                        last_user_time = 0.0
+                user_spoke = last_user_time > float(ctx.started_at or 0)
+
                 if resolve_strategy(schedule_conf) == STRATEGY_BAND:
                     band = str(getattr(ctx.outcome, "next_band", "") or "")
                     self._track_band_compliance(
@@ -384,22 +404,47 @@ class FlowOrchestrator:
                         band=band,
                         attempted=bool(getattr(ctx.outcome, "band_attempted", False)),
                     )
-                if band:
+                if band == BAND_SILENCE and user_spoke:
+                    band = ""
+                    logger.info(
+                        f"[主动消息] {plugin.session_service.get_session_log_str(normalized_session_id, session_config)} "
+                        "在本轮期间收到了用户新消息，忽略本次静默决定喵。"
+                    )
+                elif band and band != BAND_SILENCE:
                     session_payload["last_schedule_band"] = band
 
                 if band == BAND_SILENCE:
                     # 静默只影响下一次排期：本轮消息已经发出，这里不再登记 job。
                     # 解除条件只有一个 —— 用户下次开口，由 on_friend_message 清除。
+                    # 残留的调度字段与定时任务必须清掉，否则重启或倒计时会造出幽灵任务。
+                    plugin.scheduler_service.clear_session_schedule_state(
+                        normalized_session_id, keep_mute=False
+                    )
+                    try:
+                        plugin.scheduler.remove_job(normalized_session_id)
+                    except Exception:
+                        pass
+                    plugin.scheduler_service.purge_related_jobs(normalized_session_id)
                     plugin.scheduler_service.apply_mute(
                         session_payload,
                         mode=MUTE_MODE_INDEFINITE,
                         reason="model_silence",
                     )
+                    session_payload["last_schedule_band"] = BAND_SILENCE
                     logger.info(
                         f"[主动消息] {plugin.session_service.get_session_log_str(normalized_session_id, session_config)} "
                         "的模型判定不再主动开口，已进入静默态，等待用户下次发言唤醒喵。"
                     )
+                elif plugin.scheduler_service.is_muted(session_payload):
+                    # 另一个并发运行可能刚把会话置为静默：不再登记任务。
+                    logger.info(
+                        f"[主动消息] {plugin.session_service.get_session_log_str(normalized_session_id, session_config)} "
+                        "当前处于静默态，跳过本次排期喵。"
+                    )
                 else:
+                    if not band:
+                        # 回退随机时清掉旧档位，避免卡片继续展示上一轮的档位。
+                        session_payload.pop("last_schedule_band", None)
                     (
                         run_date,
                         scheduled_at,
