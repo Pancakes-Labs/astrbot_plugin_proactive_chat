@@ -3,6 +3,7 @@
 本模块集中收敛与核心 provider_ltm_settings / message_history_manager 的交互：
 - 群聊流水开关与保留条数的读取（读取侧与补写侧共用同一份判定）
 - insert() 的版本差异（max_messages 参数在旧版本中不存在）
+- message_chain_to_storage_message_parts() 的版本差异（新版新增 session_id / history_platform_id）
 """
 
 from __future__ import annotations
@@ -71,8 +72,37 @@ def supports_max_messages(history_mgr: Any) -> bool:
         return False
 
 
+def resolve_storage_parts_kwargs(
+    converter: Any,
+    *,
+    session_id: str,
+    history_platform_id: str,
+) -> dict[str, Any]:
+    """按核心 message_chain_to_storage_message_parts 签名补充版本相关关键字参数。
+
+    AstrBot 4.30.x 起该方法新增必填关键字参数 ``session_id`` 与可选参数
+    ``history_platform_id``，而旧版核心（>=4.24.0）不接受这两个参数；
+    通过签名探测统一兼容新旧版本，避免在任一版本抛出 ``TypeError``。
+    """
+    if not callable(converter):
+        return {}
+    try:
+        params = inspect.signature(converter).parameters
+    except (TypeError, ValueError):  # pragma: no cover - 不可内省的实现
+        return {}
+
+    has_varkw = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values())
+    extra: dict[str, Any] = {}
+    if has_varkw or "session_id" in params:
+        extra["session_id"] = session_id
+    if has_varkw or "history_platform_id" in params:
+        extra["history_platform_id"] = history_platform_id
+    return extra
+
+
 __all__ = [
     "DEFAULT_GROUP_HISTORY_MAX",
     "read_group_history_settings",
+    "resolve_storage_parts_kwargs",
     "supports_max_messages",
 ]

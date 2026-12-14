@@ -28,7 +28,11 @@ from ..adapters.astrbot_event import (
     dispatch_event_hook,
     resolve_message_type,
 )
-from ..adapters.astrbot_ltm import read_group_history_settings, supports_max_messages
+from ..adapters.astrbot_ltm import (
+    read_group_history_settings,
+    resolve_storage_parts_kwargs,
+    supports_max_messages,
+)
 from ..adapters.astrbot_platform import find_platform_by_id
 from ..domain.delivery_plan import format_media_summary
 from ..domain.delivery_report import DeliveryReport
@@ -330,7 +334,12 @@ class SenderService:
             attachments_dir = Path(plugin.data_dir) / "attachments"
             attachments_dir.mkdir(parents=True, exist_ok=True)
             message_parts = await self._build_storage_parts(
-                session_id, chain, insert_attachment, attachments_dir
+                session_id,
+                chain,
+                insert_attachment,
+                attachments_dir,
+                platform_id=platform_id,
+                storage_user_id=storage_user_id,
             )
             if not message_parts:
                 return
@@ -359,6 +368,9 @@ class SenderService:
         chain: MessageChain,
         insert_attachment: Any,
         attachments_dir: Path,
+        *,
+        platform_id: str | None = None,
+        storage_user_id: str | None = None,
     ) -> list:
         """逐组件转换落库分段，单个媒体失败只跳过该组件。
 
@@ -367,6 +379,18 @@ class SenderService:
         """
         if message_chain_to_storage_message_parts is None:
             return []
+
+        effective_session_id = storage_user_id or session_id
+        effective_platform_id = platform_id or (
+            session_id.split(":", 1)[0]
+            if isinstance(session_id, str) and ":" in session_id
+            else "webchat"
+        )
+        extra_kwargs = resolve_storage_parts_kwargs(
+            message_chain_to_storage_message_parts,
+            session_id=effective_session_id,
+            history_platform_id=effective_platform_id,
+        )
 
         timeout = self._media_timeout_seconds(session_id)
         parts: list = []
@@ -378,6 +402,7 @@ class SenderService:
                         single,
                         insert_attachment=insert_attachment,
                         attachments_dir=attachments_dir,
+                        **extra_kwargs,
                     ),
                     timeout=timeout,
                 )
