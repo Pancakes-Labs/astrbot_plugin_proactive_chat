@@ -14,6 +14,7 @@ from typing import Any
 
 from astrbot.api import logger
 
+from ..adapters.astrbot_event import background_context
 from ..domain.config_keys import (
     ENABLED_KEY,
     GROUP_SILENCE_SETTINGS_KEY,
@@ -138,7 +139,7 @@ class SchedulerService:
             loop = asyncio.get_running_loop()
             delay_seconds = auto_trigger_minutes * 60
             plugin.auto_trigger_timers[session_id] = loop.call_later(
-                delay_seconds, _auto_trigger_callback
+                delay_seconds, _auto_trigger_callback, context=background_context()
             )
             if not silent:
                 logger.info(
@@ -342,7 +343,8 @@ class SchedulerService:
         except Exception as e:  # noqa: BLE001 - 预选失败不应阻断排期
             logger.warning(f"[主动消息] 预选提示词模板失败，生成时将现场抽取喵: {e}")
 
-        plugin.scheduler.add_job(
+        background_context().run(
+            plugin.scheduler.add_job,
             plugin.check_and_chat,
             "date",
             run_date=run_date,
@@ -773,7 +775,7 @@ class SchedulerService:
         try:
             loop = asyncio.get_running_loop()
             plugin.group_timers[normalized_session_id] = loop.call_later(
-                idle_minutes * 60, _schedule_callback
+                idle_minutes * 60, _schedule_callback, context=background_context()
             )
         except Exception as e:
             logger.error(f"[主动消息] 设置沉默倒计时失败喵: {e}")

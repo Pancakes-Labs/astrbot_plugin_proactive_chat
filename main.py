@@ -15,6 +15,7 @@ from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.core.config.astrbot_config import AstrBotConfig
 
+from .core.adapters.astrbot_event import background_context
 from .core.adapters.event_handlers import EventHandlers
 from .core.commands.plugin_command_service import PluginCommandService
 from .core.console.runtime_server import WebConsoleServer
@@ -157,7 +158,9 @@ class ProactiveChatPlugin(star.Star):
         if task is None:
             return None
         self._telemetry_tasks.add(task)
-        task.add_done_callback(self._telemetry_tasks.discard)
+        task.add_done_callback(
+            self._telemetry_tasks.discard, context=background_context()
+        )
         return task
 
     def _track_detached_task(
@@ -171,7 +174,9 @@ class ProactiveChatPlugin(star.Star):
         if task is None:
             return None
         self._detached_tasks.add(task)
-        task.add_done_callback(self._detached_tasks.discard)
+        task.add_done_callback(
+            self._detached_tasks.discard, context=background_context()
+        )
         return task
 
     async def _cleanup_telemetry_tasks(self) -> None:

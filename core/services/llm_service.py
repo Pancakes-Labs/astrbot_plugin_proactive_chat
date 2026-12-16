@@ -11,7 +11,7 @@ from typing import Any
 from astrbot.api import logger
 
 from ...utils.time_utils import format_current_time
-from ..adapters.astrbot_event import dispatch_event_hook
+from ..adapters.astrbot_event import create_background_task, dispatch_event_hook
 from ..adapters.astrbot_provider import build_provider_request, invoke_provider
 from ..domain import prompt_contract
 from ..domain.llm_failure import FailureKind, classify_failure, resolve_policy
@@ -374,7 +374,7 @@ class LlmService:
             logger.warning("[主动消息] LLM 调用失败或返回空内容，重新调度喵。")
             if plugin.telemetry and plugin.telemetry.enabled:
                 plugin._track_task(
-                    asyncio.create_task(
+                    create_background_task(
                         plugin.telemetry.track_feature(
                             "llm_generate_result",
                             {
@@ -415,7 +415,7 @@ class LlmService:
         logger.info(f"[主动消息] LLM 已生成文本喵，长度: {len(response_text)}。")
         if plugin.telemetry and plugin.telemetry.enabled:
             plugin._track_task(
-                asyncio.create_task(
+                create_background_task(
                     plugin.telemetry.track_feature(
                         "llm_response_ready",
                         {
@@ -760,7 +760,7 @@ class LlmService:
         if not (plugin.telemetry and plugin.telemetry.enabled):
             return
         plugin._track_task(
-            asyncio.create_task(
+            create_background_task(
                 plugin.telemetry.track_feature(
                     "llm_generate_result",
                     {
@@ -796,7 +796,7 @@ class LlmService:
         if not (plugin.telemetry and plugin.telemetry.enabled):
             return
         plugin._track_task(
-            asyncio.create_task(
+            create_background_task(
                 plugin.telemetry.track_feature(
                     "llm_fallback_attempt",
                     {
@@ -809,7 +809,7 @@ class LlmService:
             )
         )
         plugin._track_task(
-            asyncio.create_task(
+            create_background_task(
                 plugin.telemetry.track_error(
                     error, module="core.services.llm_service.generate_llm_response"
                 )

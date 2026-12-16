@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import time
+from contextlib import ExitStack
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -47,6 +48,9 @@ class ProactiveContext:
 
     # --- 事件与追踪 ---
     event: Any = None
+    event_scope: ExitStack | None = field(
+        default=None, init=False, repr=False, compare=False
+    )
     # 任务开始时的状态快照（用于生成期间新消息检测）
     start_state: dict[str, Any] = field(default_factory=dict)
     trace: list[str] = field(default_factory=list)

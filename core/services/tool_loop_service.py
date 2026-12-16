@@ -12,6 +12,7 @@ from typing import Any
 
 from astrbot.api import logger
 
+from ..adapters.astrbot_event import create_background_task
 from ..adapters.astrbot_tool import (
     TOOL_LOOP_SUPPORTED,
     AgentRunResult,
@@ -432,7 +433,7 @@ class ToolLoopService:
         if not (plugin.telemetry and plugin.telemetry.enabled):
             return
         plugin._track_task(
-            asyncio.create_task(
+            create_background_task(
                 plugin.telemetry.track_feature(
                     "llm_tool_loop_result",
                     {
