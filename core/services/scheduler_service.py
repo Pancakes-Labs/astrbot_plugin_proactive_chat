@@ -965,21 +965,48 @@ class SchedulerService:
 
             # 结束计时器是人工操作：静默态一并解除。
             mute_snapshot: dict[str, Any] = {}
+            schedule_snapshot: dict[str, Any] = {}
+            schedule_snapshot_keys = (
+                "next_trigger_time",
+                "last_scheduled_at",
+                "last_schedule_min_interval_seconds",
+                "last_schedule_max_interval_seconds",
+                "last_schedule_random_interval_seconds",
+                "prompt_preset",
+            )
+            # 记下排期前是否已有任务，失败回滚时只移除本次新增的任务。
+            try:
+                had_job_before = bool(plugin.scheduler.get_job(normalized_session_id))
+            except Exception:  # noqa: BLE001
+                had_job_before = False
 
-            async def _restore_mute() -> None:
-                # 恢复静默快照并尽力落盘；落盘失败只告警，不阻断返回。
-                if not mute_snapshot:
-                    return
+            async def _rollback_failed_schedule() -> None:
+                # 排期失败时回滚：撤销新增任务并恢复静默与原排期字段。
+                if not had_job_before:
+                    try:
+                        plugin.scheduler.remove_job(normalized_session_id)
+                    except Exception as remove_e:  # noqa: BLE001
+                        logger.warning(
+                            f"[主动消息] 回滚新增调度任务失败喵: {remove_e}"
+                        )
                 async with plugin.data_lock:
                     payload = plugin.session_data.get(normalized_session_id)
-                    if isinstance(payload, dict):
+                    if not isinstance(payload, dict):
+                        return
+                    if mute_snapshot:
                         payload.update(mute_snapshot)
-                        try:
-                            await plugin.storage_service.save_data()
-                        except Exception as save_e:  # noqa: BLE001
-                            logger.warning(
-                                f"[主动消息] 恢复静默状态落盘失败喵: {save_e}"
-                            )
+                    # 原来没有的排期键删掉，原来有的还原，避免残留失败排期痕迹。
+                    for key in schedule_snapshot_keys:
+                        if key in schedule_snapshot:
+                            payload[key] = schedule_snapshot[key]
+                        else:
+                            payload.pop(key, None)
+                    try:
+                        await plugin.storage_service.save_data()
+                    except Exception as save_e:  # noqa: BLE001
+                        logger.warning(
+                            f"[主动消息] 回滚排期状态落盘失败喵: {save_e}"
+                        )
 
             if can_reschedule:
                 async with plugin.data_lock:
@@ -993,6 +1020,11 @@ class SchedulerService:
                                 "mute_reason",
                                 "last_schedule_band",
                             )
+                            if key in payload
+                        }
+                        schedule_snapshot = {
+                            key: payload.get(key)
+                            for key in schedule_snapshot_keys
                             if key in payload
                         }
                     if self.clear_mute(payload):
@@ -1030,8 +1062,8 @@ class SchedulerService:
                     )
                 if not scheduled:
                     # 返回 False（如插件正在终止）同样意味着没有替代任务：
-                    # 必须恢复静默并保留原计时器，不能继续摘除计时器。
-                    await _restore_mute()
+                    # 必须回滚静默与排期状态并保留原计时器，不能继续摘除计时器。
+                    await _rollback_failed_schedule()
                     return {"ok": False, "reason": "reschedule_failed"}
 
             # 只结束其中之一也必须摘掉另一类计时器：
