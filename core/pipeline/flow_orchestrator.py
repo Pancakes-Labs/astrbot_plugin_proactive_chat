@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import ExitStack
 from typing import Any
 
 from astrbot.api import logger
@@ -18,6 +19,7 @@ from ..adapters.astrbot_conversation import (
     verify_message_persisted,
     verify_pair_persisted,
 )
+from ..adapters.astrbot_event import proactive_event_context
 from ..domain.config_keys import ENABLED_KEY, HISTORY_ARCHIVE_MODE_KEY
 from ..domain.domain_enums import HookPoint, StageResult, TriggerSource
 from ..domain.history_marker import (
@@ -209,7 +211,10 @@ class FlowOrchestrator:
             )
 
             runner = self._runner or self.build_pipeline()
-            await runner.run(ctx)
+            # 定时器可能继承触发调度的入站事件；先隔离，再由 CONTEXT 绑定本轮事件。
+            with proactive_event_context(), ExitStack() as scope:
+                ctx.event_scope = scope
+                await runner.run(ctx)
         except Exception as e:
             await self._on_abort(
                 build_context(

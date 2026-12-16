@@ -8,6 +8,8 @@ from __future__ import annotations
 import inspect
 import traceback
 import uuid
+from collections.abc import Iterator
+from contextlib import contextmanager
 from typing import Any
 
 from astrbot.api import logger
@@ -18,6 +20,33 @@ from astrbot.core.platform.platform import PlatformStatus
 
 from ..domain.session_key import SessionKey, is_group_umo
 from .astrbot_platform import resolve_platform_instance
+
+
+@contextmanager
+def proactive_event_context(event: Any = None) -> Iterator[None]:
+    """准备时屏蔽定时器继承的旧事件；事件构造后沿用宿主的注册和清理。"""
+    try:
+        from astrbot.core.platform.astr_message_event import current_message_event
+    except ImportError:  # 旧宿主没有隐式事件上下文
+        yield
+        return
+
+    if event is not None:
+        try:
+            from astrbot.core.platform.astr_message_event import event_context
+        except ImportError:
+            pass
+        else:
+            with event_context(event):
+                yield
+            return
+
+    token = current_message_event.set(event)
+    try:
+        yield
+    finally:
+        current_message_event.reset(token)
+
 
 try:  # pragma: no cover - 取决于 AstrBot 版本
     from astrbot.core.platform.astr_message_event import AstrMessageEvent
