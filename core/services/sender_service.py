@@ -12,6 +12,7 @@ import math
 import random
 import re
 import traceback
+from contextlib import nullcontext
 from pathlib import Path
 from typing import Any
 
@@ -26,6 +27,7 @@ from astrbot.core.platform.platform import PlatformStatus
 from ..adapters.astrbot_event import (
     build_proactive_event_for_session,
     dispatch_event_hook,
+    proactive_event_context,
     resolve_message_type,
 )
 from ..adapters.astrbot_ltm import read_group_history_settings, supports_max_messages
@@ -592,9 +594,29 @@ class SenderService:
             )
             return False
 
+        # 上下文阶段已创建的事件由流水线清理。这里只接管投递时重建的事件，
+        # 覆盖装饰、实际投递和发送后钩子；仍无事件时保留原有直发路径。
+        scope = nullcontext()
         if event is None:
             event = self.build_proactive_event(session_id)
+            scope = proactive_event_context(event)
 
+        with scope:
+            return await self._deliver_proactive_message(
+                session_id, session_config, text, event, initial_chain, report, outcome
+            )
+
+    async def _deliver_proactive_message(
+        self,
+        session_id: str,
+        session_config: dict,
+        text: str,
+        event: Any,
+        initial_chain: list | None,
+        report: DeliveryReport | None,
+        outcome: Any,
+    ) -> bool:
+        plugin = self.plugin
         logger.info(
             f"[主动消息] 开始发送 {plugin.session_service.get_session_log_str(session_id, session_config)} 的主动消息喵。"
         )
