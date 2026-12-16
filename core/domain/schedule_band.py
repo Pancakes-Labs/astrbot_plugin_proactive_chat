@@ -298,9 +298,12 @@ def strip_band_from_chain(chain: Any) -> tuple[list, str]:
             continue
 
         cleaned, comp_band = parse_band_tag(text)
-        # 组件之间同样取最后一个非空档位。
         if comp_band:
             band = comp_band
+        elif parse_band_tag_attempted(text):
+            # 该组件的最后一个标签存在但值非法：清空档位，与 parse_band_tag 规则一致。
+            # 组件里没有标签时保留之前的档位，不影响跨组件累积。
+            band = ""
         if not cleaned.strip():
             continue
         if cleaned == text:
