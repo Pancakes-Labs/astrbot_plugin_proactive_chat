@@ -288,24 +288,37 @@
         // 优先用本轮持久化的实际抽样值（秒），缺失时才回退到全局配置。
         const minSeconds = Number(job.last_schedule_min_interval_seconds) || 0;
         const maxSeconds = Number(job.last_schedule_max_interval_seconds) || 0;
-        const toMinutes = (seconds) => (seconds > 0 ? Math.max(1, Math.round(seconds / 60)) : 0);
+        // 档位取样是随机秒数，不保证整分钟：非整分钟保留秒级精度，避免四舍五入失真。
+        const formatSecondsText = (seconds) => {
+            if (!(seconds > 0)) return '';
+            if (seconds % 60 === 0) return `${Math.max(1, Math.round(seconds / 60))} 分钟`;
+            return `${Math.max(1, Math.round(seconds))} 秒`;
+        };
         const hasRoundInterval = minSeconds > 0 || maxSeconds > 0;
-        const minMinutes = hasRoundInterval
-            ? toMinutes(minSeconds)
-            : (Number(job.schedule_min_interval_minutes) || 0);
-        const maxMinutes = hasRoundInterval
-            ? toMinutes(maxSeconds)
-            : (Number(job.schedule_max_interval_minutes) || 0);
+        const minMinutes = Number(job.schedule_min_interval_minutes) || 0;
+        const maxMinutes = Number(job.schedule_max_interval_minutes) || 0;
         const bandLabel = String(job.last_schedule_band_label || '').trim();
         const bandKey = String(job.last_schedule_band || '').trim();
         let intervalText;
         if (bandKey === 'silence') {
             intervalText = '不排期（静默）';
-        } else if (minMinutes > 0 && maxMinutes > 0 && minMinutes === maxMinutes) {
-            // 档位取样后上下界相等：直接给实际值，避免看起来像区间。
-            intervalText = `${minMinutes} 分钟`;
+        } else if (hasRoundInterval) {
+            if (minSeconds > 0 && maxSeconds > 0) {
+                // 档位取样后上下界相等：直接给实际值，避免看起来像区间。
+                intervalText = minSeconds === maxSeconds
+                    ? formatSecondsText(minSeconds)
+                    : `${formatSecondsText(minSeconds)} - ${formatSecondsText(maxSeconds)}`;
+            } else if (minSeconds > 0) {
+                intervalText = formatSecondsText(minSeconds);
+            } else if (maxSeconds > 0) {
+                intervalText = formatSecondsText(maxSeconds);
+            } else {
+                intervalText = '未配置';
+            }
         } else if (minMinutes > 0 && maxMinutes > 0) {
-            intervalText = `${minMinutes} - ${maxMinutes} 分钟`;
+            intervalText = minMinutes === maxMinutes
+                ? `${minMinutes} 分钟`
+                : `${minMinutes} - ${maxMinutes} 分钟`;
         } else if (minMinutes > 0) {
             intervalText = `${minMinutes} 分钟`;
         } else if (maxMinutes > 0) {
