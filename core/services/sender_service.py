@@ -25,6 +25,7 @@ from astrbot.core.message.message_event_result import (
 from astrbot.core.platform.platform import PlatformStatus
 
 from ..adapters.astrbot_event import (
+    create_background_task,
     build_proactive_event_for_session,
     dispatch_event_hook,
     proactive_event_context,
@@ -253,7 +254,7 @@ class SenderService:
     def _schedule_history_persist(self, session_id: str, chain: MessageChain) -> None:
         """后台补写平台流水，不参与发送结果判定。"""
         plugin = self.plugin
-        task = asyncio.create_task(
+        task = create_background_task(
             self.persist_proactive_message_to_platform_history(session_id, chain)
         )
         tracker = getattr(plugin, "_track_detached_task", None) or getattr(
@@ -482,7 +483,7 @@ class SenderService:
             logger.debug(traceback.format_exc())
             if plugin.telemetry and plugin.telemetry.enabled:
                 plugin._track_task(
-                    asyncio.create_task(
+                    create_background_task(
                         plugin.telemetry.track_error(
                             e,
                             module="core.message_sender._send_chain_direct",
@@ -513,7 +514,7 @@ class SenderService:
 
         # 核心 send_message 在群聊场景下会自行落库，标记来源避免同键双写。
         # 私聊仍需插件补写，同样放到后台，避免影响发送结果判定。
-        task = asyncio.create_task(
+        task = create_background_task(
             self.persist_proactive_message_to_platform_history(
                 session_id, chain, via_core_api=True
             )
@@ -687,7 +688,7 @@ class SenderService:
 
         if plugin.telemetry and plugin.telemetry.enabled:
             plugin._track_task(
-                asyncio.create_task(
+                create_background_task(
                     plugin.telemetry.track_feature(
                         "message_send_result",
                         {

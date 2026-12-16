@@ -14,6 +14,7 @@ from typing import Any
 from astrbot.api import logger
 
 from ...utils.version_utils import get_plugin_version
+from ..adapters.astrbot_event import background_context, create_background_task
 from .api_routes import OPS_HEADER_NAME, OPS_HEADER_VALUE, ApiRoutes
 from .realtime_channel import RealtimeChannel
 from .state_builder import StateBuilder
@@ -242,9 +243,11 @@ class WebConsoleServer:
             self._broadcast_dirty = True
             return
 
-        self._broadcast_task = asyncio.create_task(self._flush_broadcast_update())
+        self._broadcast_task = create_background_task(self._flush_broadcast_update())
         # 任务结束时清理引用，避免持有已完成的 Task 造成对象无法回收。
-        self._broadcast_task.add_done_callback(self._clear_broadcast_task)
+        self._broadcast_task.add_done_callback(
+            self._clear_broadcast_task, context=background_context()
+        )
 
     def _clear_broadcast_task(self, task: Any) -> None:
         """广播任务收尾：清理引用并吞掉异常，防止 asyncio 打未检索告警。"""

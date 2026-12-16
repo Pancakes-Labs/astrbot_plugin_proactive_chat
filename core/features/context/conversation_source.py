@@ -12,13 +12,12 @@
 
 from __future__ import annotations
 
-import asyncio
 import time
 from typing import Any
 
 from astrbot.api import logger
 
-from ...adapters.astrbot_event import proactive_event_context
+from ...adapters.astrbot_event import create_background_task, proactive_event_context
 from ...domain.context_block import BlockKind, ContextBlock
 from ...domain.context_source import mode_label, normalize_mode
 from ...domain.domain_enums import HookPoint, StageResult
@@ -252,7 +251,7 @@ def _track_prepared(
     )
 
     plugin._track_task(
-        asyncio.create_task(
+        create_background_task(
             plugin.telemetry.track_feature(
                 "llm_context_prepared",
                 {

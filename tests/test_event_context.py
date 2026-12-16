@@ -1,16 +1,18 @@
 """只使用本地合成事件；不接入模型、平台或调度服务。"""
 
 import asyncio
+from contextvars import ContextVar
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase
 from unittest.mock import AsyncMock, Mock, patch
 
+from astrbot.core.platform import astr_message_event as host_events
 from astrbot.core.platform.astr_message_event import current_message_event
 from astrbot.core.platform.message_type import MessageType
 from astrbot.core.platform.platform_metadata import PlatformMetadata
 from astrbot.core.utils.active_event_registry import active_event_registry
 
-from ..core.adapters.astrbot_event import ProactiveMessageEvent
+from ..core.adapters.astrbot_event import ProactiveMessageEvent, proactive_event_context
 from ..core.domain.domain_enums import HookPoint, StageResult
 from ..core.domain.session_key import SessionKey
 from ..core.features.context.conversation_source import ContextStage
@@ -19,6 +21,7 @@ from ..core.pipeline.flow_orchestrator import FlowOrchestrator
 from ..core.pipeline.hook_registry import HookRegistry
 from ..core.pipeline.pipeline_runner import PipelineRunner
 from ..core.services import sender_service
+from ..core.services.scheduler_service import SchedulerService
 
 
 class EventContextTest(IsolatedAsyncioTestCase):
@@ -44,7 +47,10 @@ class EventContextTest(IsolatedAsyncioTestCase):
         async def resolve(session_id):
             self.prepared.append(current_message_event.get())
             return SimpleNamespace(
-                session_id=session_id, conversation_id="test", conversation=None
+                session_id=session_id,
+                conversation_id="test",
+                conversation=None,
+                created=False,
             )
 
         plugin = SimpleNamespace(
@@ -190,4 +196,109 @@ class EventContextTest(IsolatedAsyncioTestCase):
                 self.assertIs(explicit, event)
             self.assertIs(implicit, event)
             self.assertTrue(active)
+        event.cleanup_temporary_local_files.assert_called_once_with()
+
+    async def test_detached_tasks_do_not_keep_completed_event(self):
+        # 走真实的两条流水补写路径和 CONTEXT 遥测入口。让子任务等到父作用域
+        # 结束后再读隐式事件，检查创建任务时复制的上下文，而不是父任务的值。
+        release = asyncio.Event()
+        marker = ContextVar("marker", default=None)
+        marker.set("keep")
+        tasks = []
+        seen = []
+
+        async def background(kind):
+            await release.wait()
+            seen.append((kind, current_message_event.get(), marker.get()))
+
+        async def persist(session_id, chain, via_core_api=False):
+            await background("core" if via_core_api else "platform")
+
+        async def observe(ctx):
+            sender._schedule_history_persist(ctx.session_id, None)
+            await sender.send_chain_via_core_api(ctx.session_id, None)
+            self.observed.append(current_message_event.get())
+            return StageResult.STOP
+
+        flow, session, event = self.make_flow("history", observe)
+        plugin = flow.plugin
+        plugin.context = SimpleNamespace(send_message=AsyncMock(return_value=True))
+        plugin.telemetry = SimpleNamespace(
+            enabled=True, track_feature=lambda *_: background("telemetry")
+        )
+        plugin._track_task = plugin._track_detached_task = tasks.append
+        sender = plugin.sender_service
+        sender.build_proactive_event = Mock(return_value=event)
+        sender.persist_proactive_message_to_platform_history = persist
+        await flow.run(session)
+        release.set()
+        await asyncio.gather(*tasks)
+        event.cleanup_temporary_local_files.assert_called_once_with()
+        self.assertIs(current_message_event.get(), self.inherited)
+        self.assertEqual(self.observed, [event])
+        self.assertCountEqual(
+            seen, [(kind, None, "keep") for kind in ("core", "platform", "telemetry")]
+        )
+
+    async def test_legacy_host_event_cleanup(self):
+        # 旧版没有 event_context；同时覆盖保留了 ContextVar 的兼容宿主。
+        for has_current in (False, True):
+            with (
+                self.subTest(has_current=has_current),
+                patch.object(host_events, "event_context"),
+                patch.object(
+                    host_events, "current_message_event", current_message_event
+                ),
+            ):
+                del host_events.event_context
+                if not has_current:
+                    del host_events.current_message_event
+                _, session, event = self.make_flow("legacy", None)
+                with self.assertRaises(asyncio.CancelledError):
+                    with proactive_event_context(event):
+                        if has_current:
+                            self.assertIs(current_message_event.get(), event)
+                        self.assertIn(
+                            event, active_event_registry._events.get(session, ())
+                        )
+                        raise asyncio.CancelledError
+                self.assertNotIn(session, active_event_registry._events)
+                self.assertIs(current_message_event.get(), self.inherited)
+                event.cleanup_temporary_local_files.assert_called_once_with()
+
+    async def test_timer_registered_inside_turn_does_not_keep_event(self):
+        flow, session, event = self.make_flow("timer", None)
+        plugin = flow.plugin
+        plugin.group_timers = {}
+        plugin.silence_baselines = {}
+        plugin.config_service.get_session_config = lambda _: {
+            "enabled": True,
+            "group_silence_settings": {"idle_minutes": 0},
+        }
+        service = SchedulerService(plugin)
+        observed = asyncio.get_running_loop().create_future()
+
+        async def callback(*args, **kwargs):
+            observed.set_result(current_message_event.get())
+
+        service.handle_group_silence_callback = callback
+        tasks = []
+        plugin._track_task = tasks.append
+        with proactive_event_context(event):
+            await service.reset_group_silence_timer(session)
+            self.assertIs(current_message_event.get(), event)
+        self.assertIsNone(await asyncio.wait_for(observed, timeout=2))
+        await asyncio.gather(*tasks)
+        self.assertIs(current_message_event.get(), self.inherited)
+
+    async def test_legacy_cleanup_error_still_unregisters_and_resets(self):
+        _, session, event = self.make_flow("error", None)
+        event.cleanup_temporary_local_files.side_effect = RuntimeError("cleanup")
+        with patch.object(host_events, "event_context"):
+            del host_events.event_context
+            with self.assertRaisesRegex(RuntimeError, "cleanup"):
+                with proactive_event_context(event):
+                    self.assertIs(current_message_event.get(), event)
+        self.assertNotIn(session, active_event_registry._events)
+        self.assertIs(current_message_event.get(), self.inherited)
         event.cleanup_temporary_local_files.assert_called_once_with()
