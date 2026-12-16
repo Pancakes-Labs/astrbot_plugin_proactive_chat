@@ -965,6 +965,22 @@ class SchedulerService:
 
             # 结束计时器是人工操作：静默态一并解除。
             mute_snapshot: dict[str, Any] = {}
+
+            async def _restore_mute() -> None:
+                # 恢复静默快照并尽力落盘；落盘失败只告警，不阻断返回。
+                if not mute_snapshot:
+                    return
+                async with plugin.data_lock:
+                    payload = plugin.session_data.get(normalized_session_id)
+                    if isinstance(payload, dict):
+                        payload.update(mute_snapshot)
+                        try:
+                            await plugin.storage_service.save_data()
+                        except Exception as save_e:  # noqa: BLE001
+                            logger.warning(
+                                f"[主动消息] 恢复静默状态落盘失败喵: {save_e}"
+                            )
+
             if can_reschedule:
                 async with plugin.data_lock:
                     payload = plugin.session_data.get(normalized_session_id)
@@ -983,7 +999,22 @@ class SchedulerService:
                         logger.info(
                             f"[主动消息] Web 端结束计时器时已解除 {plugin.session_service.get_session_log_str(normalized_session_id, session_config)} 的静默态喵。"
                         )
-                        await plugin.storage_service.save_data()
+                        try:
+                            await plugin.storage_service.save_data()
+                        except Exception as e:  # noqa: BLE001 - 需恢复静默并保留原计时器
+                            logger.error(
+                                f"[主动消息] 结束计时器时保存静默解除状态失败，已恢复静默并保留原计时器喵: {e}"
+                            )
+                            # 持锁内直接复原内存快照，再尽力持久化。
+                            if isinstance(payload, dict) and mute_snapshot:
+                                payload.update(mute_snapshot)
+                                try:
+                                    await plugin.storage_service.save_data()
+                                except Exception as save_e:  # noqa: BLE001
+                                    logger.warning(
+                                        f"[主动消息] 恢复静默状态落盘失败喵: {save_e}"
+                                    )
+                            return {"ok": False, "reason": "reschedule_failed"}
 
             # 先登记替代任务再摘除计时器：排期失败时原计时器仍可继续工作，
             # 不会出现“旧计时器已消失、新任务也不存在”的空窗。
@@ -1000,12 +1031,7 @@ class SchedulerService:
                 if not scheduled:
                     # 返回 False（如插件正在终止）同样意味着没有替代任务：
                     # 必须恢复静默并保留原计时器，不能继续摘除计时器。
-                    if mute_snapshot:
-                        async with plugin.data_lock:
-                            payload = plugin.session_data.get(normalized_session_id)
-                            if isinstance(payload, dict):
-                                payload.update(mute_snapshot)
-                                await plugin.storage_service.save_data()
+                    await _restore_mute()
                     return {"ok": False, "reason": "reschedule_failed"}
 
             # 只结束其中之一也必须摘掉另一类计时器：
