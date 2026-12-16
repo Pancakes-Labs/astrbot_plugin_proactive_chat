@@ -284,12 +284,56 @@
             ? Math.max(0, windowSeconds - remainingSeconds)
             : 0;
 
-        // 发送延迟取配置项口径，与配置页「最短/最长发送延迟」文案对齐。
+        // 发送延迟口径按本轮实际生效的区间展示。
+        // 优先用本轮持久化的实际抽样值（秒），缺失时才回退到全局配置。
+        const minSeconds = Number(job.last_schedule_min_interval_seconds) || 0;
+        const maxSeconds = Number(job.last_schedule_max_interval_seconds) || 0;
+        // 档位取样是随机秒数，不保证整分钟：非整分钟保留秒级精度，避免四舍五入失真。
+        const formatSecondsText = (seconds) => {
+            if (!(seconds > 0)) return '';
+            if (seconds % 60 === 0) return `${Math.max(1, Math.round(seconds / 60))} 分钟`;
+            return `${Math.max(1, Math.round(seconds))} 秒`;
+        };
+        const hasRoundInterval = minSeconds > 0 || maxSeconds > 0;
         const minMinutes = Number(job.schedule_min_interval_minutes) || 0;
         const maxMinutes = Number(job.schedule_max_interval_minutes) || 0;
-        const intervalText = (minMinutes > 0 && maxMinutes > 0)
-            ? `${minMinutes} - ${maxMinutes} 分钟`
-            : (minMinutes > 0 ? `${minMinutes} 分钟` : (maxMinutes > 0 ? `${maxMinutes} 分钟` : '未配置'));
+        const bandLabel = String(job.last_schedule_band_label || '').trim();
+        const bandKey = String(job.last_schedule_band || '').trim();
+        let intervalText;
+        if (bandKey === 'silence') {
+            intervalText = '不排期（静默）';
+        } else if (hasRoundInterval) {
+            if (minSeconds > 0 && maxSeconds > 0) {
+                // 档位取样后上下界相等：直接给实际值，避免看起来像区间。
+                intervalText = minSeconds === maxSeconds
+                    ? formatSecondsText(minSeconds)
+                    : `${formatSecondsText(minSeconds)} - ${formatSecondsText(maxSeconds)}`;
+            } else if (minSeconds > 0) {
+                intervalText = formatSecondsText(minSeconds);
+            } else if (maxSeconds > 0) {
+                intervalText = formatSecondsText(maxSeconds);
+            } else {
+                intervalText = '未配置';
+            }
+        } else if (minMinutes > 0 && maxMinutes > 0) {
+            intervalText = minMinutes === maxMinutes
+                ? `${minMinutes} 分钟`
+                : `${minMinutes} - ${maxMinutes} 分钟`;
+        } else if (minMinutes > 0) {
+            intervalText = `${minMinutes} 分钟`;
+        } else if (maxMinutes > 0) {
+            intervalText = `${maxMinutes} 分钟`;
+        } else {
+            intervalText = '未配置';
+        }
+        // 档位行：random 策略下不参与取样，需与「未记录」区分开。
+        // 解析失败告警只对档位模式生效，切回随机后不再误报。
+        let bandText = '未参与（随机间隔）';
+        let bandWarning = false;
+        if (job.schedule_strategy === 'band') {
+            bandText = bandLabel || '未记录（本轮为随机间隔）';
+            bandWarning = Number(job.band_parse_failures) > 0;
+        }
 
         // 免打扰支持多时段：拆分后逐段格式化，非法片段原样展示便于排查配置错误。
         // 开关关闭时统一显示「未启用」，避免与时段配置产生歧义。
@@ -341,6 +385,9 @@
             unansweredIsLimited: unansweredSpec.isLimited,
             unansweredIsWarning: unansweredSpec.isWarning,
             intervalText: intervalText,
+            bandText: bandText,
+            bandWarning: bandWarning,
+            bandParseFailures: Number(job.band_parse_failures) || 0,
             quietText: quietText,
             promptPresetPicked: presetSpec.picked,
             promptPresetName: presetSpec.name,

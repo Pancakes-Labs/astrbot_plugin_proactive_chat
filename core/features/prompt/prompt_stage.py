@@ -18,11 +18,13 @@
 from __future__ import annotations
 
 import random
+import time
+from datetime import datetime
 from typing import Any
 
 from astrbot.api import logger
 
-from ....utils.time_utils import format_current_time
+from ....utils.time_utils import format_current_time, format_relative_age
 from ...adapters.astrbot_tool import TOOL_LOOP_SUPPORTED
 from ...domain.context_block import BlockKind
 from ...domain.domain_enums import HookPoint, StageResult
@@ -36,7 +38,9 @@ from ...domain.prompt_contract import (
 from ...domain.prompt_placeholders import (
     PLACEHOLDER_CONVERSATION_TYPE,
     PLACEHOLDER_CURRENT_TIME,
+    PLACEHOLDER_LAST_BAND_LABEL,
     PLACEHOLDER_PLATFORM_HISTORY_LAST_TIME,
+    PLACEHOLDER_SILENCE_DURATION,
     PLACEHOLDER_UNANSWERED_COUNT,
     build_capabilities,
     conversation_type_label,
@@ -47,6 +51,11 @@ from ...domain.prompt_templates import (
     get_output_format,
     resolve_active_template,
     session_type_of,
+)
+from ...domain.schedule_band import (
+    STRATEGY_BAND,
+    band_label,
+    resolve_strategy,
 )
 from ...domain.tool_policy import ToolPolicy
 from ...pipeline.stage_protocol import BaseStage
@@ -80,18 +89,42 @@ class PromptStage(BaseStage):
             session_type = str(facts["session_type"])
         unanswered_count = int(facts.get("unanswered_count", ctx.unanswered_count) or 0)
 
+        # 智能调度策略下模型要自报下次档位，需要相对时间与历史档位作为依据。
+        # 群聊的排期由沉默计时器驱动，档位结果不会被消费，协议只在私聊启用。
+        schedule_conf = session_config.get("schedule_settings") or {}
+        schedule_protocol = (
+            resolve_strategy(schedule_conf) == STRATEGY_BAND
+            and session_type == "friend"
+        )
+        last_band = str(facts.get("last_band") or "")
+
         capabilities = build_capabilities(
             session_type=session_type,
             source_mode=source_mode,
             platform_history_count=platform_history_count,
             conversation_history_count=self._conversation_history_count(ctx),
             source_names=source_names,
+            last_band_available=bool(last_band),
         )
         values = {
             PLACEHOLDER_CURRENT_TIME: format_current_time(plugin.timezone),
             PLACEHOLDER_UNANSWERED_COUNT: str(unanswered_count),
             PLACEHOLDER_CONVERSATION_TYPE: conversation_type_label(session_type),
         }
+        # 这两个占位符的取值与调度策略无关：只要模板里出现就必须给值。
+        silence_seconds = facts.get("silence_seconds", -1)
+        if isinstance(silence_seconds, (int, float)) and silence_seconds >= 0:
+            # 先把上次发言时刻还原成 datetime 再交给它做差值展示。
+            values[PLACEHOLDER_SILENCE_DURATION] = format_relative_age(
+                datetime.fromtimestamp(
+                    time.time() - float(silence_seconds), plugin.timezone
+                ),
+                plugin.timezone,
+            )
+        else:
+            values[PLACEHOLDER_SILENCE_DURATION] = "未知"
+        if last_band:
+            values[PLACEHOLDER_LAST_BAND_LABEL] = band_label(last_band)
         # 流水正文由 CONTEXT 阶段单独注入，这里必须给出流水时间占位符的取值：
         # 能力判定为「可用但无值」时解析器会保留字面量，模型会直接读到标记。
         if platform_history_count > 0:
@@ -140,6 +173,7 @@ class PromptStage(BaseStage):
             custom_style=custom_style,
             tool_enabled=tool_enabled,
             source_names=source_names,
+            schedule_protocol=schedule_protocol,
         )
         self._append_layers(ctx, head_layers)
 
@@ -167,6 +201,13 @@ class PromptStage(BaseStage):
         raw_template_text = self._append_template(
             ctx, main_template, values, capabilities
         )
+
+        # ---- 调度协议（用户模板之后、安全约束之前）----
+        # 约束的是交卷格式，必须紧跟模板，否则模型会把它读成场景说明的一部分。
+        schedule_layers = [
+            item for item in tail_layers if item.get("source", "").endswith(":schedule")
+        ]
+        self._append_layers(ctx, schedule_layers)
 
         # ---- 安全约束（永远最后）----
         safety_layers = [

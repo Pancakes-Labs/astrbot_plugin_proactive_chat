@@ -29,6 +29,7 @@ from ..domain.prompt_placeholders import (
     PLACEHOLDER_CONVERSATION_TYPE,
     PLACEHOLDER_CURRENT_TIME,
     PLACEHOLDER_PLATFORM_HISTORY_LAST_TIME,
+    PLACEHOLDER_SILENCE_DURATION,
     PLACEHOLDER_SPECS,
     PLACEHOLDER_UNANSWERED_COUNT,
     build_capabilities,
@@ -52,6 +53,7 @@ from ..domain.prompt_templates import (
     pick_template_index,
     resolve_active_template,
 )
+from ..domain.schedule_band import STRATEGY_BAND, resolve_strategy
 from ..domain.tool_policy import ToolPolicy
 
 try:  # pragma: no cover - 取决于 AstrBot 版本
@@ -367,11 +369,15 @@ class PromptAdminService:
                 if source_mode in {"conversation_history", "hybrid"}
                 else 0
             ),
+            # 预览没有历史档位，按首轮处理：该行整行删除。
+            last_band_available=False,
         )
         values = {
             PLACEHOLDER_CURRENT_TIME: "2026-01-01 12:00:00",
             PLACEHOLDER_UNANSWERED_COUNT: str(unanswered_count),
             PLACEHOLDER_CONVERSATION_TYPE: conversation_type_label(session_type),
+            # 与运行期一致：这两个值恒填，否则模板里的标记会漏给模型。
+            PLACEHOLDER_SILENCE_DURATION: "2 小时",
         }
         # 流水能力已判定可用时必须给出时间取值。
         if capabilities.get(CAP_PLATFORM_HISTORY):
@@ -381,11 +387,16 @@ class PromptAdminService:
         tool_enabled = ToolPolicy.from_session_config(section).contract_enabled(
             TOOL_LOOP_SUPPORTED
         )
+        schedule_protocol = (
+            resolve_strategy(section.get("schedule_settings") or {}) == STRATEGY_BAND
+            and session_type == "friend"
+        )
         head_layers, tail_layers = build_prompt_layers(
             session_type,
             source_mode,
             custom_style=custom_style,
             tool_enabled=tool_enabled,
+            schedule_protocol=schedule_protocol,
         )
 
         sections: list[dict[str, Any]] = []
@@ -434,6 +445,19 @@ class PromptAdminService:
                     "template_name": template.get("name", ""),
                     "weight": template.get("weight"),
                     "text": rendered,
+                }
+            )
+
+        # 调度协议在用户模板之后、安全约束之前，与运行期顺序一致。
+        for layer in tail_layers:
+            if not str(layer.get("source", "")).endswith(":schedule"):
+                continue
+            sections.append(
+                {
+                    "kind": "contract",
+                    "label": "调度协议",
+                    "source": layer.get("source", ""),
+                    "text": str(layer.get("text") or ""),
                 }
             )
 

@@ -223,6 +223,14 @@ function TasksView({ onRefresh }) {
                                                 : '倒计时结束后才会抽取提示词模板',
                                             warning: task.promptPresetWarning,
                                         },
+                                        {
+                                            label: '调度档位',
+                                            value: task.bandText,
+                                            warning: task.bandWarning,
+                                            title: task.bandWarning
+                                                ? `模型已连续 ${task.bandParseFailures} 轮输出无法解析的调度标签，当前按随机间隔排期`
+                                                : '模型本轮自报的间隔档位',
+                                        },
                                         { label: '发送延迟', value: task.intervalText },
                                         { label: '免打扰时段', value: task.quietText },
                                         {

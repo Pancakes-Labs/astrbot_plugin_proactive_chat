@@ -125,6 +125,8 @@
         '{{conversation_type}}': '会话类型（私聊/群聊）',
         '{{platform_history_lines}}': '平台聊天流水正文',
         '{{platform_history_last_time}}': '流水最后一条时间',
+        '{{silence_duration}}': '距上次对话过了多久',
+        '{{last_band_label}}': '上次选择的间隔档位',
     });
 
     // 模板不再区分类型：每条模板就是一句主动消息正文。
