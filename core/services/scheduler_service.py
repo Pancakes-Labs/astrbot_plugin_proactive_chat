@@ -96,13 +96,13 @@ class SchedulerService:
         value = section.get(key)
         return value if isinstance(value, dict) else {}
 
-    async def setup_auto_trigger(self, session_id: str, silent: bool = False) -> None:
-        """为指定会话设置自动主动消息触发器。"""
+    async def setup_auto_trigger(self, session_id: str, silent: bool = False) -> bool:
+        """为指定会话设置自动主动消息触发器，返回是否真正建立计时器。"""
         plugin = self.plugin
         session_id = plugin.session_service.normalize_session_id(session_id)
         session_config = plugin.config_service.get_session_config(session_id)
         if not session_config:
-            return
+            return False
 
         auto_trigger_settings = self._section_dict(
             session_config, STARTUP_CHECK_SETTINGS_KEY
@@ -111,14 +111,14 @@ class SchedulerService:
             logger.debug(
                 f"[主动消息] {plugin.session_service.get_session_log_str(session_id, session_config)} 未启用启动后检测喵。"
             )
-            return
+            return False
         auto_trigger_minutes = auto_trigger_settings.get("after_silence_minutes", 5)
 
         if auto_trigger_minutes <= 0:
             logger.debug(
                 f"[主动消息] {plugin.session_service.get_session_log_str(session_id, session_config)} 的自动触发时间设置为0，禁用自动触发喵。"
             )
-            return
+            return False
 
         if session_id in plugin.auto_trigger_timers:
             try:
@@ -156,8 +156,10 @@ class SchedulerService:
                     f"[主动消息] 已为 {plugin.session_service.get_session_log_str(session_id, session_config)} 设置自动主动消息触发器喵，"
                     f"将在 {auto_trigger_minutes} 分钟后检查是否需要自动触发喵。"
                 )
+            return True
         except Exception as e:
             logger.error(f"[主动消息] 设置自动触发计时器失败喵: {e}")
+            return False
 
     def iter_related_auto_trigger_keys(self, session_id: str) -> list[str]:
         """列出与目标会话相关的自动触发计时器键（含同目标历史键）。"""
@@ -634,11 +636,19 @@ class SchedulerService:
             f"[主动消息] 正在为 {plugin.session_service.get_session_log_str(resolved_session_id)} 设置自动触发器喵。"
         )
         auto_trigger_minutes = auto_trigger_settings.get("after_silence_minutes", 5)
+        if auto_trigger_minutes <= 0:
+            # 零分钟按现有规则禁用启动检测，不能对外报告已创建。
+            logger.debug(
+                f"[主动消息] {plugin.session_service.get_session_log_str(resolved_session_id)} 的自动触发时间设置为0，禁用自动触发喵。"
+            )
+            return "disabled"
+        created = await self.setup_auto_trigger(resolved_session_id, silent=True)
+        if not created:
+            return "disabled"
         logger.info(
             f"[主动消息] 已为 {plugin.session_service.get_session_log_str(resolved_session_id)} 设置启动检测计时器喵，"
             f"将在 {auto_trigger_minutes} 分钟静默后安排一次主动消息喵。"
         )
-        await self.setup_auto_trigger(resolved_session_id, silent=True)
         return "created"
 
     async def init_jobs_from_data(self) -> None:
@@ -961,7 +971,12 @@ class SchedulerService:
                     if isinstance(payload, dict):
                         mute_snapshot = {
                             key: payload.get(key)
-                            for key in ("mute_mode", "mute_until", "mute_reason")
+                            for key in (
+                                "mute_mode",
+                                "mute_until",
+                                "mute_reason",
+                                "last_schedule_band",
+                            )
                             if key in payload
                         }
                     if self.clear_mute(payload):
@@ -973,16 +988,19 @@ class SchedulerService:
             # 先登记替代任务再摘除计时器：排期失败时原计时器仍可继续工作，
             # 不会出现“旧计时器已消失、新任务也不存在”的空窗。
             if can_reschedule:
+                scheduled = False
                 try:
-                    await self.schedule_next_chat_and_save(
+                    scheduled = await self.schedule_next_chat_and_save(
                         normalized_session_id, reset_counter=False
                     )
                 except Exception as e:  # noqa: BLE001 - 需保留原计时器
                     logger.error(
                         f"[主动消息] 结束计时器时登记后续任务失败，保留原计时器喵: {e}"
                     )
+                if not scheduled:
+                    # 返回 False（如插件正在终止）同样意味着没有替代任务：
+                    # 必须恢复静默并保留原计时器，不能继续摘除计时器。
                     if mute_snapshot:
-                        # 排期失败时恢复原静默，避免操作失败却把静默丢掉。
                         async with plugin.data_lock:
                             payload = plugin.session_data.get(normalized_session_id)
                             if isinstance(payload, dict):
