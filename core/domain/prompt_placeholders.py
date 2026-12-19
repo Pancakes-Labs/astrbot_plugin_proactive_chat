@@ -22,6 +22,10 @@ PLACEHOLDER_UNANSWERED_COUNT = "{{unanswered_count}}"
 PLACEHOLDER_PLATFORM_HISTORY_LINES = "{{platform_history_lines}}"
 PLACEHOLDER_PLATFORM_HISTORY_LAST_TIME = "{{platform_history_last_time}}"
 PLACEHOLDER_CONVERSATION_TYPE = "{{conversation_type}}"
+# 距上次对话过了多久。
+PLACEHOLDER_SILENCE_DURATION = "{{silence_duration}}"
+# 上一轮模型自己选的调度档位（中文描述，不给枚举名）。
+PLACEHOLDER_LAST_BAND_LABEL = "{{last_band_label}}"
 
 # 任意 {{...}} 形态，用于识别未知占位符（用户拼错时的提示依据）。
 _ANY_PLACEHOLDER_RE = re.compile(r"\{\{[^{}]*\}\}")
@@ -39,6 +43,8 @@ CAP_UNANSWERED = "unanswered"
 CAP_PLATFORM_HISTORY = "platform_history"
 CAP_CONVERSATION_HISTORY = "conversation_history"
 CAP_SESSION_TYPE = "session_type"
+# 历史调度档位：仅在智能调度策略下可用，且首轮没有历史。
+CAP_LAST_BAND = "last_band"
 
 
 @dataclass(frozen=True)
@@ -86,6 +92,19 @@ PLACEHOLDER_SPECS: tuple[PlaceholderSpec, ...] = (
         label="流水最后一条时间",
         requires=frozenset({CAP_PLATFORM_HISTORY}),
         # 时间标签单独成行时整行删除更干净，避免“最后一条发生在：。”这种残句。
+        line_removable=True,
+    ),
+    PlaceholderSpec(
+        key=PLACEHOLDER_SILENCE_DURATION,
+        label="距上次对话",
+        requires=frozenset({CAP_TIME}),
+        fallback="未知",
+    ),
+    PlaceholderSpec(
+        key=PLACEHOLDER_LAST_BAND_LABEL,
+        label="上次选择的间隔档位",
+        requires=frozenset({CAP_LAST_BAND}),
+        # 首轮没有历史档位：整行删掉。
         line_removable=True,
     ),
 )
@@ -281,6 +300,7 @@ def build_capabilities(
     platform_history_count: int = 0,
     conversation_history_count: int = 0,
     source_names=None,
+    last_band_available: bool = False,
 ) -> dict[str, bool]:
     """由运行时事实推导能力集。
 
@@ -310,6 +330,8 @@ def build_capabilities(
         CAP_SESSION_TYPE: session_type in {"friend", "group"},
         CAP_PLATFORM_HISTORY: has_platform,
         CAP_CONVERSATION_HISTORY: has_conversation,
+        # 首轮没有历史档位，调用方据此让该行整行删除而不是渲染成空格子。
+        CAP_LAST_BAND: bool(last_band_available),
     }
 
 
@@ -320,6 +342,7 @@ def conversation_type_label(session_type: str) -> str:
 
 __all__ = [
     "CAP_CONVERSATION_HISTORY",
+    "CAP_LAST_BAND",
     "CAP_PLATFORM_HISTORY",
     "CAP_SESSION_TYPE",
     "CAP_TIME",
@@ -327,8 +350,10 @@ __all__ = [
     "PLACEHOLDERS",
     "PLACEHOLDER_CONVERSATION_TYPE",
     "PLACEHOLDER_CURRENT_TIME",
+    "PLACEHOLDER_LAST_BAND_LABEL",
     "PLACEHOLDER_PLATFORM_HISTORY_LAST_TIME",
     "PLACEHOLDER_PLATFORM_HISTORY_LINES",
+    "PLACEHOLDER_SILENCE_DURATION",
     "PLACEHOLDER_SPECS",
     "PLACEHOLDER_UNANSWERED_COUNT",
     "PlaceholderSpec",

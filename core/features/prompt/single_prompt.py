@@ -16,6 +16,11 @@ from ...domain.llm_outcome import LlmOutcome
 from ...domain.model_scene import ModelScene
 from ...domain.prompt_block import PromptBlock
 from ...domain.prompt_templates import PROMPT_SETTINGS_KEY, TEMPLATES_KEY
+from ...domain.schedule_band import (
+    parse_band_tag,
+    parse_band_tag_attempted,
+    strip_band_from_chain,
+)
 from ...domain.tool_markup_cleaner import (
     clean_chain_components,
     clean_llm_text,
@@ -59,6 +64,10 @@ class DeliberateStage(BaseStage):
         result_chain: list = []
         llm_response: Any = None
         trace: dict = {}
+        # 循环外初始化：空回重试时首次迭代可能不产生有效档位。
+        band = ""
+        band_source = ""
+        band_attempted = False
 
         for attempt in range(self.MAX_EMPTY_RETRIES + 1):
             # trace 由调用链就地回填实际使用的 Provider / 模型 / 回退位置。
@@ -106,6 +115,23 @@ class DeliberateStage(BaseStage):
                     "已在存档与发送前完成清洗喵。"
                 )
 
+            # 调度标签在清洗后解析。正文与消息链必须分别剥离：
+            # 只要正文里取到了档位就跳过链式剥离，会把链里的标签漏给用户。
+            # 尝试标记在剥离之前取，剥离后就无从判断模型有没有试过。
+            band_attempted = parse_band_tag_attempted(response_text)
+            response_text, band = parse_band_tag(response_text)
+            band_source = "text_tag" if band else ""
+            if result_chain:
+                if not band_attempted:
+                    band_attempted = any(
+                        parse_band_tag_attempted(str(getattr(comp, "text", "") or ""))
+                        for comp in result_chain
+                    )
+                result_chain, chain_band = strip_band_from_chain(result_chain)
+                if not band and chain_band:
+                    band = chain_band
+                    band_source = "text_tag"
+
             if response_text or result_chain:
                 break
 
@@ -126,6 +152,9 @@ class DeliberateStage(BaseStage):
             model=str(trace.get("model") or ""),
             fallback_index=int(trace.get("fallback_index") or 0),
             failures=list(trace.get("failures") or []),
+            next_band=band,
+            band_source=band_source,
+            band_attempted=band_attempted,
         )
         # PROMPT 阶段登记的正文即本轮实际提示词，此处不再重复登记；
         # 仅在该阶段缺失时补记一条，保证 RECORD 仍能存档送出的内容。

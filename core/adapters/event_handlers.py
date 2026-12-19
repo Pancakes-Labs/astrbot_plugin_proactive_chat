@@ -90,6 +90,7 @@ class EventHandlers:
         current_time = time.time()
         self._mark_memory_message_time(normalized_session_id, current_time)
 
+        mute_cleared = False
         async with self.plugin.data_lock:
             friend_payload = self.plugin.session_data.setdefault(
                 normalized_session_id, {}
@@ -98,12 +99,29 @@ class EventHandlers:
                 friend_payload["self_id"] = event.get_self_id()
 
             self._mark_persisted_message_time(normalized_session_id, current_time)
+            # 用户再次开口即代表重新建立了联系：任何静默都立即解除。
+            mute_cleared = self.plugin.scheduler_service.clear_mute(friend_payload)
+            if mute_cleared:
+                logger.info(
+                    f"[主动消息] {self.plugin.session_service.get_session_log_str(normalized_session_id)} 收到用户新消息，已解除静默态喵。"
+                )
             # 真实用户发言后计数重新有意义：必须在会话是否启用的检查之前
             # 完成归零与清标记；归零与清标记必须立即落盘。
             friend_cleared = friend_payload.pop(UNTRUSTED_MARK_KEY, None) is not None
+            need_save = False
             if friend_payload.get("unanswered_count", 0) != 0 or friend_cleared:
                 friend_payload["unanswered_count"] = 0
-                await self.plugin.storage_service.save_data()
+                need_save = True
+            elif mute_cleared:
+                need_save = True
+            if need_save:
+                try:
+                    await self.plugin.storage_service.save_data()
+                except Exception as e:
+                    # 持久化失败不能阻断后续重排，内存态已经是最新的。
+                    logger.warning(
+                        f"[主动消息] 保存用户消息状态失败，仍继续重排喵: {e}"
+                    )
 
         auto_trigger_cancelled = (
             await self.plugin.scheduler_service.cancel_all_related_auto_triggers(
@@ -165,11 +183,17 @@ class EventHandlers:
         logger.info(
             f"[主动消息] 重置 {self.plugin.session_service.get_session_log_str(normalized_session_id, session_config)} 的未回复计数器为0喵。"
         )
-        await self.plugin.scheduler_service.schedule_next_chat_and_save(
-            normalized_session_id, reset_counter=True
-        )
+        await self._reschedule_after_user_message(normalized_session_id, session_config)
         # 私聊有新消息同样会改变自动触发计时器，需立即同步到管理端。
         await self._notify_web_console("friend_message")
+
+    async def _reschedule_after_user_message(
+        self, session_id: str, session_config: dict
+    ) -> None:
+        """用户发言后立即重排下一次主动消息。"""
+        await self.plugin.scheduler_service.schedule_next_chat_and_save(
+            session_id, reset_counter=True
+        )
 
     # ------------------------------------------------------------------
     # 群聊

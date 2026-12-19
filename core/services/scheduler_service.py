@@ -21,6 +21,13 @@ from ..domain.config_keys import (
     SESSION_LIST_KEY,
     STARTUP_CHECK_SETTINGS_KEY,
 )
+from ..domain.schedule_band import (
+    BAND_SILENCE,
+    STRATEGY_BAND,
+    band_interval_seconds,
+    is_random_band,
+    resolve_strategy,
+)
 from ..domain.session_key import is_friend_type
 from ..domain.unanswered_counter import (
     REASON_MISSING_WITH_HISTORY,
@@ -31,6 +38,10 @@ from ..domain.unanswered_counter import (
     reaches_max_unanswered,
     resolve_unanswered_state,
 )
+
+# 静默态取值
+MUTE_MODE_INDEFINITE = "indefinite"
+MUTE_MODE_UNTIL = "until"
 
 
 class SchedulerService:
@@ -85,13 +96,13 @@ class SchedulerService:
         value = section.get(key)
         return value if isinstance(value, dict) else {}
 
-    async def setup_auto_trigger(self, session_id: str, silent: bool = False) -> None:
-        """为指定会话设置自动主动消息触发器。"""
+    async def setup_auto_trigger(self, session_id: str, silent: bool = False) -> bool:
+        """为指定会话设置自动主动消息触发器，返回是否真正建立计时器。"""
         plugin = self.plugin
         session_id = plugin.session_service.normalize_session_id(session_id)
         session_config = plugin.config_service.get_session_config(session_id)
         if not session_config:
-            return
+            return False
 
         auto_trigger_settings = self._section_dict(
             session_config, STARTUP_CHECK_SETTINGS_KEY
@@ -100,14 +111,14 @@ class SchedulerService:
             logger.debug(
                 f"[主动消息] {plugin.session_service.get_session_log_str(session_id, session_config)} 未启用启动后检测喵。"
             )
-            return
-
+            return False
         auto_trigger_minutes = auto_trigger_settings.get("after_silence_minutes", 5)
+
         if auto_trigger_minutes <= 0:
             logger.debug(
                 f"[主动消息] {plugin.session_service.get_session_log_str(session_id, session_config)} 的自动触发时间设置为0，禁用自动触发喵。"
             )
-            return
+            return False
 
         if session_id in plugin.auto_trigger_timers:
             try:
@@ -145,8 +156,10 @@ class SchedulerService:
                     f"[主动消息] 已为 {plugin.session_service.get_session_log_str(session_id, session_config)} 设置自动主动消息触发器喵，"
                     f"将在 {auto_trigger_minutes} 分钟后检查是否需要自动触发喵。"
                 )
+            return True
         except Exception as e:
             logger.error(f"[主动消息] 设置自动触发计时器失败喵: {e}")
+            return False
 
     def iter_related_auto_trigger_keys(self, session_id: str) -> list[str]:
         """列出与目标会话相关的自动触发计时器键（含同目标历史键）。"""
@@ -214,12 +227,77 @@ class SchedulerService:
         if not session_config or not session_config.get(ENABLED_KEY, False):
             return False
 
+        check_time = current_time if current_time is not None else time.time()
         next_trigger = session_info.get("next_trigger_time")
         if not isinstance(next_trigger, (int, float)):
             return False
 
-        check_time = current_time if current_time is not None else time.time()
         return check_time < (next_trigger + 60)
+
+    # ------------------------------------------------------------------
+    # 静默态（模型主动取消主动消息）
+    # ------------------------------------------------------------------
+    @staticmethod
+    def is_muted(session_info: dict | None, current_time: float | None = None) -> bool:
+        """判断会话当前是否处于静默态。
+
+        两种静默语义：
+        - indefinite：模型判定不再主动开口，只能由用户下次发言解除；
+        - until：临时静默，到期后自动失效。
+        """
+        if not isinstance(session_info, dict):
+            return False
+        mode = str(session_info.get("mute_mode") or "")
+        if mode == MUTE_MODE_INDEFINITE:
+            return True
+        if mode != MUTE_MODE_UNTIL:
+            return False
+        mute_until = session_info.get("mute_until")
+        if not isinstance(mute_until, (int, float)):
+            return False
+        check_time = current_time if current_time is not None else time.time()
+        return check_time < float(mute_until)
+
+    @staticmethod
+    def apply_mute(
+        session_info: dict,
+        *,
+        mode: str,
+        until: float | None = None,
+        reason: str = "",
+    ) -> None:
+        """写入静默态字段。
+
+        只操作内存：调用方通常已持有 data_lock，由它决定何时落盘。
+        """
+        if not isinstance(session_info, dict):
+            return
+        session_info["mute_mode"] = str(mode or "")
+        session_info["mute_reason"] = str(reason or "")
+        if until is not None:
+            session_info["mute_until"] = float(until)
+        else:
+            session_info.pop("mute_until", None)
+
+    @staticmethod
+    def clear_mute(session_info: dict | None) -> bool:
+        """清除静默态，返回是否确有变更。
+
+        用户发言即代表重新建立了联系，任何静默都必须立即解除，
+        否则被静默的会话会在用户已经回来之后仍拒绝排期。
+        """
+        if not isinstance(session_info, dict):
+            return False
+        changed = False
+        for key in ("mute_mode", "mute_until", "mute_reason"):
+            if key in session_info:
+                del session_info[key]
+                changed = True
+        # 静默档位是静默态的一部分：解除静默后不能再残留。
+        if str(session_info.get("last_schedule_band") or "") == BAND_SILENCE:
+            session_info.pop("last_schedule_band", None)
+            changed = True
+        return changed
 
     def clear_session_schedule_state(
         self,
@@ -228,6 +306,7 @@ class SchedulerService:
         keep_unanswered_count: bool = True,
         keep_last_message_time: bool = True,
         keep_self_id: bool = True,
+        keep_mute: bool = False,
     ) -> bool:
         """清理会话上的调度持久化字段，避免残留幽灵任务状态。"""
         session_info = self.plugin.session_data.get(session_id)
@@ -241,6 +320,9 @@ class SchedulerService:
             protected_keys.add("last_message_time")
         if keep_self_id:
             protected_keys.add("self_id")
+        if keep_mute:
+            # 故障恢复不应撤销已生效的静默，只清排期字段。
+            protected_keys.update(("mute_mode", "mute_until", "mute_reason"))
 
         schedule_keys = {
             "next_trigger_time",
@@ -251,6 +333,15 @@ class SchedulerService:
             # 预选模板属于本轮排期的产物：会话被禁用或任务过期后若不清，
             # 下次启用会带着一条用户早已忘记的模板进入新一轮。
             "prompt_preset",
+            # 静默与等待评估都是排期态：会话被禁用后若残留，
+            # 重新启用时会继续被一条早已失效的静默挡住。
+            "mute_mode",
+            "mute_until",
+            "mute_reason",
+            "last_schedule_band",
+            # 协议遵循计数也是调度态，切换随机模式后不应继续告警。
+            "band_parse_failures",
+            "band_compliance_ok",
         }
 
         changed = False
@@ -267,12 +358,17 @@ class SchedulerService:
     # 调度时间计算（全项目唯一来源）
     # ------------------------------------------------------------------
     def compute_next_trigger(
-        self, schedule_conf: dict
+        self, schedule_conf: dict, band: str | None = None
     ) -> tuple[datetime, float, int, int, int, float]:
         """计算下一次主动消息的触发时间。
 
-        由“最小/最大间隔分钟数”推导随机间隔并生成执行时间。
-        私聊调度与自动触发共用本方法，确保时间语义只在一处维护。
+        默认按最小/最大间隔分钟数随机取样（旧行为）。传入具体时间档位时
+        改用该档位的配置区间取样，因此智能调度与随机调度共用同一处时间语义。
+
+        档位取值有三种情况，都必须落到同一处实现：
+        - 具体时间档位：按档位区间取样；
+        - random：模型显式交回控制权，按全局 min/max 取样（与旧行为一致）；
+        - 空串/非法值（含 silence）：同样按全局 min/max 取样，属于兜底。
 
         Returns:
             (run_date, scheduled_at, min_interval, max_interval,
@@ -284,7 +380,20 @@ class SchedulerService:
             min_interval,
             int(schedule_conf.get("max_delay_minutes", 600)) * 60,
         )
-        random_interval = random.randint(min_interval, max_interval)
+
+        band_interval = band_interval_seconds(str(band or ""), schedule_conf)
+        if band_interval > 0:
+            random_interval = band_interval
+            # band 模式下的区间上下界只用于日志展示，取实际取样值即可，
+            # 避免面板显示一个与该档位无关的全局区间。
+            min_interval = max_interval = band_interval
+        else:
+            if is_random_band(band):
+                logger.info(
+                    "[主动消息] 模型指定 random 档位，本次间隔按全局随机区间取样喵。"
+                )
+            random_interval = random.randint(min_interval, max_interval)
+
         scheduled_at = time.time()
         next_trigger_time = scheduled_at + random_interval
         run_date = datetime.fromtimestamp(next_trigger_time, tz=plugin.timezone)
@@ -527,11 +636,19 @@ class SchedulerService:
             f"[主动消息] 正在为 {plugin.session_service.get_session_log_str(resolved_session_id)} 设置自动触发器喵。"
         )
         auto_trigger_minutes = auto_trigger_settings.get("after_silence_minutes", 5)
+        if auto_trigger_minutes <= 0:
+            # 零分钟按现有规则禁用启动检测，不能对外报告已创建。
+            logger.debug(
+                f"[主动消息] {plugin.session_service.get_session_log_str(resolved_session_id)} 的自动触发时间设置为0，禁用自动触发喵。"
+            )
+            return "disabled"
+        created = await self.setup_auto_trigger(resolved_session_id, silent=True)
+        if not created:
+            return "disabled"
         logger.info(
             f"[主动消息] 已为 {plugin.session_service.get_session_log_str(resolved_session_id)} 设置启动检测计时器喵，"
             f"将在 {auto_trigger_minutes} 分钟静默后安排一次主动消息喵。"
         )
-        await self.setup_auto_trigger(resolved_session_id, silent=True)
         return "created"
 
     async def init_jobs_from_data(self) -> None:
@@ -653,6 +770,14 @@ class SchedulerService:
         schedule_conf = session_config.get("schedule_settings", {})
 
         async with plugin.data_lock:
+            # 静默期内不得排期：否则 RESCHEDULE/自动触发会不断造出注定被
+            # MuteStage 拦下的任务，形成静默期的空转重试。
+            if self.is_muted(plugin.session_data.get(normalized_session_id)):
+                logger.info(
+                    f"[主动消息] {plugin.session_service.get_session_log_str(normalized_session_id, session_config)} 处于静默态，跳过排期喵。"
+                )
+                return False
+
             # 取消意图与任务登记必须原子：cancel_job 同样在锁内写入标记。
             if cancel_check is not None and cancel_check():
                 logger.info(
@@ -677,13 +802,23 @@ class SchedulerService:
                 except Exception:
                     pass
 
+            reset_payload = plugin.session_data.setdefault(normalized_session_id, {})
             if reset_counter:
-                reset_payload = plugin.session_data.setdefault(
-                    normalized_session_id, {}
-                )
                 reset_payload["unanswered_count"] = 0
                 # 计数被显式重置为 0，此前的「不可信」推断随之失效。
                 reset_payload.pop(UNTRUSTED_MARK_KEY, None)
+
+            # 用户发言触发重排时沿用上一轮模型自报的档位：这次发言不改变
+            # 「下次隔多久再开口」的量级，而新档位只能由下一次生成产出。
+            band = ""
+            if resolve_strategy(schedule_conf) == STRATEGY_BAND:
+                band = str(reset_payload.get("last_schedule_band") or "")
+                if band == BAND_SILENCE:
+                    # 静默档位不参与取样，按随机兜底处理。
+                    band = ""
+            if not band:
+                # 回退随机时清掉旧档位，避免卡片与历史占位符继续引用它。
+                reset_payload.pop("last_schedule_band", None)
 
             (
                 run_date,
@@ -692,7 +827,7 @@ class SchedulerService:
                 max_interval,
                 random_interval,
                 next_trigger_time,
-            ) = self.compute_next_trigger(schedule_conf)
+            ) = self.compute_next_trigger(schedule_conf, band or None)
 
             # 先写会话数据再注册任务：预选需要读取本轮 scheduled_at 作为轮次标识。
             session_payload = plugin.session_data.setdefault(normalized_session_id, {})
@@ -828,17 +963,107 @@ class SchedulerService:
                 session_config and session_config.get(ENABLED_KEY, False)
             )
 
+            # 结束计时器是人工操作：静默态一并解除。
+            mute_snapshot: dict[str, Any] = {}
+            schedule_snapshot: dict[str, Any] = {}
+            schedule_snapshot_keys = (
+                "next_trigger_time",
+                "last_scheduled_at",
+                "last_schedule_min_interval_seconds",
+                "last_schedule_max_interval_seconds",
+                "last_schedule_random_interval_seconds",
+                "prompt_preset",
+            )
+            # 记下排期前是否已有任务，失败回滚时只移除本次新增的任务。
+            try:
+                had_job_before = bool(plugin.scheduler.get_job(normalized_session_id))
+            except Exception:  # noqa: BLE001
+                had_job_before = False
+
+            async def _rollback_failed_schedule() -> None:
+                # 排期失败时回滚：撤销新增任务并恢复静默与原排期字段。
+                if not had_job_before:
+                    try:
+                        plugin.scheduler.remove_job(normalized_session_id)
+                    except Exception as remove_e:  # noqa: BLE001
+                        logger.warning(
+                            f"[主动消息] 回滚新增调度任务失败喵: {remove_e}"
+                        )
+                async with plugin.data_lock:
+                    payload = plugin.session_data.get(normalized_session_id)
+                    if not isinstance(payload, dict):
+                        return
+                    if mute_snapshot:
+                        payload.update(mute_snapshot)
+                    # 原来没有的排期键删掉，原来有的还原，避免残留失败排期痕迹。
+                    for key in schedule_snapshot_keys:
+                        if key in schedule_snapshot:
+                            payload[key] = schedule_snapshot[key]
+                        else:
+                            payload.pop(key, None)
+                    try:
+                        await plugin.storage_service.save_data()
+                    except Exception as save_e:  # noqa: BLE001
+                        logger.warning(
+                            f"[主动消息] 回滚排期状态落盘失败喵: {save_e}"
+                        )
+
+            if can_reschedule:
+                async with plugin.data_lock:
+                    payload = plugin.session_data.get(normalized_session_id)
+                    if isinstance(payload, dict):
+                        mute_snapshot = {
+                            key: payload.get(key)
+                            for key in (
+                                "mute_mode",
+                                "mute_until",
+                                "mute_reason",
+                                "last_schedule_band",
+                            )
+                            if key in payload
+                        }
+                        schedule_snapshot = {
+                            key: payload.get(key)
+                            for key in schedule_snapshot_keys
+                            if key in payload
+                        }
+                    if self.clear_mute(payload):
+                        logger.info(
+                            f"[主动消息] Web 端结束计时器时已解除 {plugin.session_service.get_session_log_str(normalized_session_id, session_config)} 的静默态喵。"
+                        )
+                        try:
+                            await plugin.storage_service.save_data()
+                        except Exception as e:  # noqa: BLE001 - 需恢复静默并保留原计时器
+                            logger.error(
+                                f"[主动消息] 结束计时器时保存静默解除状态失败，已恢复静默并保留原计时器喵: {e}"
+                            )
+                            # 持锁内直接复原内存快照，再尽力持久化。
+                            if isinstance(payload, dict) and mute_snapshot:
+                                payload.update(mute_snapshot)
+                                try:
+                                    await plugin.storage_service.save_data()
+                                except Exception as save_e:  # noqa: BLE001
+                                    logger.warning(
+                                        f"[主动消息] 恢复静默状态落盘失败喵: {save_e}"
+                                    )
+                            return {"ok": False, "reason": "reschedule_failed"}
+
             # 先登记替代任务再摘除计时器：排期失败时原计时器仍可继续工作，
             # 不会出现“旧计时器已消失、新任务也不存在”的空窗。
             if can_reschedule:
+                scheduled = False
                 try:
-                    await self.schedule_next_chat_and_save(
+                    scheduled = await self.schedule_next_chat_and_save(
                         normalized_session_id, reset_counter=False
                     )
                 except Exception as e:  # noqa: BLE001 - 需保留原计时器
                     logger.error(
                         f"[主动消息] 结束计时器时登记后续任务失败，保留原计时器喵: {e}"
                     )
+                if not scheduled:
+                    # 返回 False（如插件正在终止）同样意味着没有替代任务：
+                    # 必须回滚静默与排期状态并保留原计时器，不能继续摘除计时器。
+                    await _rollback_failed_schedule()
                     return {"ok": False, "reason": "reschedule_failed"}
 
             # 只结束其中之一也必须摘掉另一类计时器：
@@ -966,6 +1191,15 @@ class SchedulerService:
                 if auto_result == "existing":
                     return {"ok": False, "reason": "already_scheduled"}
                 return {"ok": False, "reason": "no_timer_config"}
+
+            # 确认替代计时器建立成功后再解除静默，避免失败却把静默悄悄清掉。
+            async with plugin.data_lock:
+                payload = plugin.session_data.get(normalized_session_id)
+                if self.clear_mute(payload):
+                    logger.info(
+                        f"[主动消息] Web 端重新计时时已解除 {plugin.session_service.get_session_log_str(normalized_session_id, session_config)} 的静默态喵。"
+                    )
+                    await plugin.storage_service.save_data()
 
             logger.info(
                 f"[主动消息] Web 管理端已重置 {plugin.session_service.get_session_log_str(normalized_session_id, session_config)} 的计时器喵。"
