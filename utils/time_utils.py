@@ -16,6 +16,9 @@ _WEEKDAY_NAMES_ZH = ("周一", "周二", "周三", "周四", "周五", "周六",
 _CLOCK_SAME_DAY_FORMAT = "%H:%M"
 _CLOCK_OTHER_DAY_FORMAT = "%m-%d %H:%M"
 
+# 免打扰顺延的最大固定余量轮数：防止异常配置导致无限循环。
+MAX_QUIET_DEFER_STEPS = 64
+
 
 # 多时段分隔符：中英文逗号与顿号都接受，避免用户手输时因全角符号失效
 _QUIET_RANGE_SEPARATOR = re.compile(r"[,，、]")
@@ -115,9 +118,9 @@ def defer_out_of_quiet_hours(
     """如果目标时间落在免打扰时段内，顺延到该时段结束后再随机延迟。
 
     delay_range 给出时在 [low, high] 秒内随机取延迟（保留打散性），
-    未给出时按固定 margin_seconds 延迟。顺延后仍可能落在另一段免打扰里
-    （例如 22-2 紧接着 3-6），因此按最多若干轮迭代，保证返回的是
-    真正落在免打扰之外的时间。
+    未给出时按固定 margin_seconds 延迟。抽样延迟可能再次落回免打扰
+    （例如 23-7 配合十几小时的档位），因此先按段数循环抽样，仍落回时
+    退化为固定余量逐段顺延，保证返回的时间真正落在免打扰之外。
     """
     ranges = parse_quiet_ranges(quiet_hours_str)
     if not ranges:
@@ -133,7 +136,7 @@ def defer_out_of_quiet_hours(
     if quiet_end is None:
         return target_time
 
-    # 最多尝试覆盖所有段数 + 1 轮，防止异常配置导致死循环。
+    # 先按抽样延迟尝试覆盖所有段数 + 1 轮。
     candidate = target_time
     for _ in range(len(ranges) + 1):
         if delay_range is not None:
@@ -144,6 +147,15 @@ def defer_out_of_quiet_hours(
         else:
             delay = max(int(margin_seconds), 0)
         candidate = quiet_end.timestamp() + delay
+        candidate_moment = _to_moment(candidate)
+        quiet_end = _quiet_end_moment(candidate_moment, ranges)
+        if quiet_end is None:
+            return candidate
+
+    # 抽样延迟反复落回免打扰：改用固定余量，从每段结束时刻逐段顺延。
+    margin = max(int(margin_seconds), 1)
+    for _ in range(MAX_QUIET_DEFER_STEPS):
+        candidate = quiet_end.timestamp() + margin
         candidate_moment = _to_moment(candidate)
         quiet_end = _quiet_end_moment(candidate_moment, ranges)
         if quiet_end is None:

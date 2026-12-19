@@ -23,6 +23,7 @@ from ..domain.config_keys import (
 )
 from ..domain.schedule_band import (
     BAND_SILENCE,
+    DECISION_FALLBACK_BUFFER_SECONDS,
     STRATEGY_BAND,
     band_interval_seconds,
     is_random_band,
@@ -383,10 +384,15 @@ class SchedulerService:
             min_interval,
             int(schedule_conf.get("max_delay_minutes", 600)) * 60,
         )
-        # 智能调度下线时兜底排期不能早于决策窗口，否则决策还没跑就要发消息。
-        if resolve_strategy(schedule_conf) == STRATEGY_BAND:
+        # 智能调度下兜底排期不能早于决策窗口：给模型调用留出余量。
+        # 模型明确返回 random 时不再抬高，保证按用户配置的区间取样。
+        band_text = str(band or "")
+        if resolve_strategy(schedule_conf) == STRATEGY_BAND and not is_random_band(
+            band_text
+        ):
             decision_seconds = resolve_decision_delay_seconds(schedule_conf)
-            min_interval = max(min_interval, decision_seconds + 1)
+            fallback_min = decision_seconds + DECISION_FALLBACK_BUFFER_SECONDS
+            min_interval = max(min_interval, fallback_min)
             max_interval = max(max_interval, min_interval)
 
         band_interval = band_interval_seconds(str(band or ""), schedule_conf)
@@ -414,8 +420,13 @@ class SchedulerService:
             next_trigger_time,
         )
 
-    def purge_related_jobs(self, session_id: str) -> None:
-        """清理同一目标但不同 UMO 的调度任务，防止幽灵任务。"""
+    def purge_related_jobs(
+        self, session_id: str, *, exclude_id: str | None = None
+    ) -> None:
+        """清理同一目标但不同 UMO 的调度任务，防止幽灵任务。
+
+        exclude_id 给出时保留该任务。
+        """
         plugin = self.plugin
         parsed = plugin.session_service.parse_session_id(session_id)
         if not parsed:
@@ -426,6 +437,8 @@ class SchedulerService:
 
         for job in plugin.scheduler.get_jobs():
             job_id = str(job.id)
+            if exclude_id is not None and job_id == exclude_id:
+                continue
             job_parsed = plugin.session_service.parse_session_id(job_id)
             if not job_parsed:
                 continue
@@ -451,7 +464,6 @@ class SchedulerService:
         """
         plugin = self.plugin
         normalized = plugin.session_service.normalize_session_id(run_session_id)
-        self.purge_related_jobs(normalized)
 
         if scheduled_at is None:
             session_info = plugin.session_data.get(normalized, {})
@@ -476,6 +488,8 @@ class SchedulerService:
             replace_existing=True,
             misfire_grace_time=60,
         )
+        # 新任务注册成功后再清理同目标旧任务：注册失败时旧任务仍在。
+        self.purge_related_jobs(normalized, exclude_id=normalized)
 
     def has_related_persisted_task(self, session_id: str) -> bool:
         """判断同一目标是否存在仍可恢复的持久化任务（避免重复触发）。"""
@@ -735,6 +749,8 @@ class SchedulerService:
                     continue
 
                 self.add_chat_job(normalized_session_id, run_date)
+                # 恢复任务同样需要档位决策：决策定时器只在内存，重启后已丢失。
+                self._request_band_decision(normalized_session_id)
                 logger.info(
                     f"[主动消息] 已成功从文件恢复任务喵: {plugin.session_service.get_session_log_str(session_id, session_config)}, 执行时间: {run_date} 喵"
                 )
