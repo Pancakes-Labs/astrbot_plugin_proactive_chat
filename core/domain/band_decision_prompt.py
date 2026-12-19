@@ -26,7 +26,7 @@ def build_decision_system_prompt(schedule_conf: Any = None) -> str:
         "1. 聊天里提到的时间线索优先；提到具体时间时，大致档位要与之一致。\n"
         "2. 根据当前时间、对话上下文、语境以及运行信息给出合适档位。\n\n"
         "[输出示例]\n"
-        "适合十来分钟后再次开口时，只回复：\n"
+        "如果最终选择 short 档，只回复：\n"
         "short\n"
         "不要回复：档位：short、我选择 short、short。\n\n"
         "[注意]\n"

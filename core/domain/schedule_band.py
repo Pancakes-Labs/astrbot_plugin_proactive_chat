@@ -87,6 +87,9 @@ DEFAULT_DECISION_HISTORY_LIMIT = 40
 MIN_DECISION_HISTORY_LIMIT = 5
 MAX_DECISION_HISTORY_LIMIT = 200
 
+# 兜底排期在决策窗口之后的额外余量（秒）：给决策模型调用留出完成时间。
+DECISION_FALLBACK_BUFFER_SECONDS = 60
+
 # 档位别名：覆盖模型可能给出的同义写法与中文写法。
 _BAND_ALIASES: dict[str, str] = {
     "urgent": BAND_URGENT,
@@ -108,7 +111,6 @@ _BAND_ALIASES: dict[str, str] = {
     "middle": BAND_MID,
     "normal": BAND_MID,
     "default": BAND_MID,
-    "中": BAND_MID,
     "中等": BAND_MID,
     "一会": BAND_MID,
     "一会儿": BAND_MID,
@@ -131,6 +133,24 @@ _BAND_ALIASES: dict[str, str] = {
 }
 
 _ASCII_WORD_RE = re.compile(r"[A-Za-z]+")
+# 包裹在档位词外侧的引号、Markdown 与句末标点。
+_BAND_WRAPPER_RE = re.compile(r"^[\s`\"'“”‘’*]+|[\s`\"'“”‘’*。.!！?？,，;；:：]+$")
+# 决策模型偶尔带上的字段名前缀：仅用于再次尝试整段精确匹配。
+_PREFIX_LABEL_RE = re.compile(
+    r"^(?:档位|选择|答案|band|result|choice)\s*[:：]\s*", re.IGNORECASE
+)
+# 否定表达：出现在档位词之前时该档位不可采信。
+_NEGATION_RE = re.compile(
+    r"(?<![A-Za-z])(?:not|no|never|dont|don't|avoid|except|without)"
+    r"(?![A-Za-z])|不要|不是|别选|勿选|避免|除了",
+    re.IGNORECASE,
+)
+
+
+def _strip_band_wrappers(text: str) -> str:
+    """去掉档位词外侧的引号、Markdown 与句末标点。"""
+    value = _BAND_WRAPPER_RE.sub("", text.strip()).strip()
+    return _PREFIX_LABEL_RE.sub("", value).strip()
 
 
 def normalize_band(value: Any) -> str:
@@ -152,12 +172,13 @@ def normalize_band(value: Any) -> str:
 def parse_decision_band(text: Any) -> str:
     """从决策模型的输出里提取一个合法档位。
 
-    决策模型可能只回一个词，也可能带引号、句号或简短说明；
-    优先整段精确匹配，其次扫英文词，最后按中文别名兜底。
+    只接受明确且唯一的档位表态：整段就是一个档位（允许引号与句末标点），
+    或说明里只出现一个未被否定的档位。出现多个档位词、否定表达或无法
+    唯一确定时返回空串，调用方据此保留兜底排期。
     """
     if not isinstance(text, str):
         return ""
-    cleaned = text.strip()
+    cleaned = _strip_band_wrappers(text)
     if not cleaned:
         return ""
 
@@ -165,15 +186,28 @@ def parse_decision_band(text: Any) -> str:
     if direct:
         return direct
 
+    found: list[tuple[int, str]] = []
     for match in _ASCII_WORD_RE.finditer(cleaned):
         band = normalize_band(match.group(0))
         if band:
-            return band
-
+            found.append((match.start(), band))
     for alias in sorted(_BAND_ALIASES, key=len, reverse=True):
-        if not alias.isascii() and alias in cleaned:
-            return _BAND_ALIASES[alias]
-    return ""
+        if alias.isascii():
+            continue
+        start = cleaned.find(alias)
+        if start >= 0:
+            found.append((start, _BAND_ALIASES[alias]))
+    if not found:
+        return ""
+
+    found.sort(key=lambda item: item[0])
+    if len({band for _pos, band in found}) != 1:
+        # 提到多个档位（常见于解释或对比）无法判断最终选择。
+        return ""
+    pos, band = found[0]
+    if _NEGATION_RE.search(cleaned[:pos]):
+        return ""
+    return band
 
 
 def is_time_band(band: Any) -> bool:
@@ -372,6 +406,7 @@ __all__ = [
     "BAND_SILENCE",
     "BAND_URGENT",
     "DECISION_DELAY_KEY",
+    "DECISION_FALLBACK_BUFFER_SECONDS",
     "DECISION_HISTORY_LIMIT_KEY",
     "DEFAULT_BAND",
     "DEFAULT_BANDS",
