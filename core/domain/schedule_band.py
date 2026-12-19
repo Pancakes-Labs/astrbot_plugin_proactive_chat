@@ -1,11 +1,11 @@
 """主动消息调度档位（band）。
 
-模型在生成正文时顺带选择一个档位，插件据此决定下一次主动消息的间隔。
+档位由独立的决策模型根据会话历史给出，插件据此决定下一次主动消息的间隔。
 档位用枚举而不是具体分钟数：让模型做分类任务可靠，做回归任务不可靠。
 具体秒数由本模块在档位区间内随机取样，保留打散性，避免每次卡在边界。
 
 五个时间档位之外另有两个特殊项：
-- silence：不表达时间间隔，而是不再主动开口，由编排层写入静默态并停止排期；
+- silence：不再主动开口，由决策结果写入静默态并停止排期；
 - random：不限定区间，显式把间隔交回「最短～最长」的全局随机（旧行为）。
 两者都不参与区间取样，也不在强度顺序里。
 
@@ -57,8 +57,7 @@ MIN_BAND_INTERVAL_SECONDS = 60
 # 默认档位：首轮没有历史档位可参考时使用。
 DEFAULT_BAND = BAND_MID
 
-# 给模型看的中文说明，用于 {{last_band_label}} 占位符。
-# 刻意不给枚举名：枚举名会让模型在正文里复读“我用了 mid 档”这类元信息。
+# 档位的中文说明，供卡片展示与决策提示词参考。
 BAND_LABELS: dict[str, str] = {
     BAND_URGENT: "极短间隔（几分钟内）",
     BAND_SHORT: "较短间隔（十来分钟）",
@@ -76,8 +75,19 @@ STRATEGY_KEY = "strategy"
 # 档位区间在 schedule_settings 下的键名。
 BANDS_KEY = "bands"
 
+# 决策模型调用延迟配置（秒）：聊天安静这么久后分析会话并给出档位。
+DECISION_DELAY_KEY = "decision_delay_seconds"
+DEFAULT_DECISION_DELAY_SECONDS = 60
+MIN_DECISION_DELAY_SECONDS = 30
+MAX_DECISION_DELAY_SECONDS = 900
+
+# 决策上下文注入的历史条数上限，可配置。
+DECISION_HISTORY_LIMIT_KEY = "decision_history_limit"
+DEFAULT_DECISION_HISTORY_LIMIT = 40
+MIN_DECISION_HISTORY_LIMIT = 5
+MAX_DECISION_HISTORY_LIMIT = 200
+
 # 档位别名：覆盖模型可能给出的同义写法与中文写法。
-# 只在标签里的枚举值解析失败时使用，不参与主路径判定。
 _BAND_ALIASES: dict[str, str] = {
     "urgent": BAND_URGENT,
     "now": BAND_URGENT,
@@ -120,28 +130,7 @@ _BAND_ALIASES: dict[str, str] = {
     "silence": BAND_SILENCE,
 }
 
-# 标签名后必须是空白、/ 或 >：否则 <next-page> 这类字面文本会被误判成标签。
-_NEXT_TAG_NAME = r"<\s*next(?=[\s/>])"
-
-# 成对标签：<next band="short"></next>，模型偶尔会写成闭合形式。
-_BAND_PAIRED_RE = re.compile(
-    _NEXT_TAG_NAME + r"[^<>]{0,120}>[^<]{0,200}<\s*/\s*next\s*>",
-    re.IGNORECASE | re.DOTALL,
-)
-
-# 单标签：<next band="short"/> 或 <next band="short">。
-# 限制标签体长度，避免畸形输出让惰性匹配退化成二次扫描。
-_BAND_OPEN_RE = re.compile(_NEXT_TAG_NAME + r"[^<>]{0,120}/?\s*>", re.IGNORECASE)
-
-# 从标签体内提取 band 属性：属性名要有边界，完整取出再交给 normalize_band。
-_BAND_ATTR_RE = re.compile(
-    r"(?<![A-Za-z0-9_-])band\s*=\s*(?:\"([^\"]*)\"|'([^']*)'|([^\s/>]+))",
-    re.IGNORECASE,
-)
-
-# 被截断的开标签残片：输出在标签内部结束时不会出现闭合 >，
-# 上面的正则都命中不了，只能按「最后一个 > 之后出现 <next」识别。
-_TRUNCATED_START_RE = re.compile(_NEXT_TAG_NAME, re.IGNORECASE)
+_ASCII_WORD_RE = re.compile(r"[A-Za-z]+")
 
 
 def normalize_band(value: Any) -> str:
@@ -160,6 +149,33 @@ def normalize_band(value: Any) -> str:
     return _BAND_ALIASES.get(text, "")
 
 
+def parse_decision_band(text: Any) -> str:
+    """从决策模型的输出里提取一个合法档位。
+
+    决策模型可能只回一个词，也可能带引号、句号或简短说明；
+    优先整段精确匹配，其次扫英文词，最后按中文别名兜底。
+    """
+    if not isinstance(text, str):
+        return ""
+    cleaned = text.strip()
+    if not cleaned:
+        return ""
+
+    direct = normalize_band(cleaned)
+    if direct:
+        return direct
+
+    for match in _ASCII_WORD_RE.finditer(cleaned):
+        band = normalize_band(match.group(0))
+        if band:
+            return band
+
+    for alias in sorted(_BAND_ALIASES, key=len, reverse=True):
+        if not alias.isascii() and alias in cleaned:
+            return _BAND_ALIASES[alias]
+    return ""
+
+
 def is_time_band(band: Any) -> bool:
     """判断是否为参与区间取样的档位（random、silence 与非法值都不算）。"""
     return str(band or "") in BAND_ORDER
@@ -168,8 +184,8 @@ def is_time_band(band: Any) -> bool:
 def is_random_band(band: Any) -> bool:
     """判断是否为显式交回全局随机的档位。
 
-    与空串区分开：空串是没取到档位（解析失败 / 首轮无历史），
-    random 是模型明确要求按旧的全局区间随机，两者在日志与排障里必须可分辨。
+    与空串区分开：空串是没取到档位（决策失败），
+    random 是决策模型明确要求按旧的全局区间随机，两者在日志与排期里必须可分辨。
     """
     return str(band or "") == BAND_RANDOM
 
@@ -177,167 +193,6 @@ def is_random_band(band: Any) -> bool:
 def band_label(band: Any) -> str:
     """档位的中文说明；未知档位返回空串。"""
     return BAND_LABELS.get(str(band or ""), "")
-
-
-def _extract_band_from_tag(tag_text: str) -> str:
-    """从一段标签文本里抠出 band 值。"""
-    match = _BAND_ATTR_RE.search(tag_text or "")
-    if match is None:
-        return ""
-    value = match.group(1) or match.group(2) or match.group(3) or ""
-    return normalize_band(value)
-
-
-def _find_bands(text: str) -> list[str]:
-    """按出现顺序收集文本里所有调度标签的档位值（含空串占位）。
-
-    返回列表长度与发现到的标签数量一致，空串表示该标签格式合法但值非法。
-    保留占位是为了让「有标签但值非法」与「没有标签」两种情况可区分：
-    前者说明模型在尝试遵守协议，后者说明它根本没理会协议。
-    """
-    found: list[tuple[int, str]] = []
-    for match in _BAND_PAIRED_RE.finditer(text):
-        found.append((match.start(), _extract_band_from_tag(match.group(0))))
-    for match in _BAND_OPEN_RE.finditer(text):
-        found.append((match.start(), _extract_band_from_tag(match.group(0))))
-    found.sort(key=lambda item: item[0])
-    return [band for _pos, band in found]
-
-
-def parse_band_tag(text: Any) -> tuple[str, str]:
-    """解析并剥离调度标签。
-
-    Returns:
-        (清理后的正文, 档位)。档位为空串表示没有取到可用档位，
-        调用方应回退到随机策略。
-
-    只认最后一个标签：模型偶尔会把标签重复输出，取最后一个更接近它的
-    最终结论；若最后一个标签值非法则返回空串回退随机，不能沿用更早的
-    已被模型替换掉的选择。
-    """
-    if not isinstance(text, str) or not text:
-        return "", ""
-
-    bands = _find_bands(text)
-    band = bands[-1] if bands else ""
-
-    cleaned = strip_band_tag(text)
-    return cleaned, band
-
-
-def strip_band_tag(text: Any) -> str:
-    """移除所有调度标签，只保留正文。
-
-    与 parse_band_tag 分开导出：投递前的兜底清洗只需要剥离，不关心档位。
-    """
-    if not isinstance(text, str) or not text:
-        return "" if text is None else str(text)
-
-    cleaned = _BAND_PAIRED_RE.sub("", text)
-    cleaned = _BAND_OPEN_RE.sub("", cleaned)
-    cleaned = _strip_truncated_tag(cleaned)
-    if cleaned == text:
-        # 没有标签时原样返回。
-        return text
-    return _collapse_lines(cleaned)
-
-
-def _strip_truncated_tag(text: str) -> str:
-    """剥离被截断的标签残片。
-
-    截断残片必然位于最后一个 > 之后，只在该后缀里查找即可，
-    不影响正文中正常出现的尖括号（如 “a < b”）。
-    """
-    if "<" not in text:
-        return text
-    suffix_start = text.rfind(">") + 1
-    suffix = text[suffix_start:]
-    match = _TRUNCATED_START_RE.search(suffix)
-    if match is None:
-        return text
-    return text[: suffix_start + match.start()]
-
-
-def _collapse_lines(text: str) -> str:
-    """压缩因剥离标签产生的多余空行与行尾空白。"""
-    result: list[str] = []
-    pending_blank = False
-    for line in text.splitlines():
-        stripped = line.rstrip()
-        if stripped:
-            if pending_blank and result:
-                result.append("")
-            result.append(stripped)
-            pending_blank = False
-        else:
-            pending_blank = True
-    return "\n".join(result).strip()
-
-
-def strip_band_from_chain(chain: Any) -> tuple[list, str]:
-    """从消息链的文本组件里剥离调度标签。
-
-    链式产出时正文在组件里而不是 completion_text 上，只清洗顶层文本
-    会漏掉标签，最终把它一并发给用户。
-
-    Returns:
-        (清理后的组件列表, 取到的档位)。被清空的文本组件直接丢弃，
-        其余类型（图片、语音等）原样保留。
-    """
-    from .media_policy import is_text_component
-
-    result: list = []
-    band = ""
-    for comp in chain or []:
-        if not is_text_component(comp):
-            result.append(comp)
-            continue
-        text = getattr(comp, "text", None)
-        if not isinstance(text, str):
-            result.append(comp)
-            continue
-
-        cleaned, comp_band = parse_band_tag(text)
-        if comp_band:
-            band = comp_band
-        elif parse_band_tag_attempted(text):
-            # 该组件的最后一个标签存在但值非法：清空档位，与 parse_band_tag 规则一致。
-            # 组件里没有标签时保留之前的档位，不影响跨组件累积。
-            band = ""
-        if not cleaned.strip():
-            continue
-        if cleaned == text:
-            result.append(comp)
-            continue
-        try:
-            result.append(type(comp)(text=cleaned))
-        except Exception:
-            try:
-                comp.text = cleaned
-                result.append(comp)
-            except Exception:
-                continue
-    return result, band
-
-
-def has_band_tag(text: Any) -> bool:
-    """判断文本中是否出现了调度标签（含非法值的标签）。"""
-    if not isinstance(text, str) or "<" not in text:
-        return False
-    return bool(_BAND_OPEN_RE.search(text) or _BAND_PAIRED_RE.search(text))
-
-
-def parse_band_tag_attempted(text: Any) -> bool:
-    """判断模型是否尝试输出了调度标签。
-
-    与 has_band_tag 的区别：被截断或格式略有偏差的标签也算一次尝试。
-    用于统计模型遵循协议的比例，连续失败时据此降级。
-    """
-    if not isinstance(text, str) or "<" not in text:
-        return False
-    if has_band_tag(text):
-        return True
-    return bool(_TRUNCATED_START_RE.search(text))
 
 
 # ----------------------------------------------------------------------
@@ -352,6 +207,44 @@ def resolve_strategy(schedule_conf: Any) -> str:
     if raw in {STRATEGY_BAND, "smart", "model", "llm", "协议", "智能"}:
         return STRATEGY_BAND
     return STRATEGY_RANDOM
+
+
+def resolve_decision_delay_seconds(schedule_conf: Any) -> int:
+    """读取决策模型调用延迟（秒），并限制在配置约定的上下界内。"""
+    raw = None
+    if isinstance(schedule_conf, dict):
+        raw = schedule_conf.get(DECISION_DELAY_KEY)
+    try:
+        number = (
+            float(raw)
+            if raw is not None and raw != ""
+            else float(DEFAULT_DECISION_DELAY_SECONDS)
+        )
+    except (TypeError, ValueError):
+        number = float(DEFAULT_DECISION_DELAY_SECONDS)
+    if not math.isfinite(number):
+        number = float(DEFAULT_DECISION_DELAY_SECONDS)
+    value = int(round(number))
+    return max(MIN_DECISION_DELAY_SECONDS, min(MAX_DECISION_DELAY_SECONDS, value))
+
+
+def resolve_decision_history_limit(schedule_conf: Any) -> int:
+    """读取决策模型注入的历史条数上限，并限制在配置约定的上下界内。"""
+    raw = None
+    if isinstance(schedule_conf, dict):
+        raw = schedule_conf.get(DECISION_HISTORY_LIMIT_KEY)
+    try:
+        number = (
+            float(raw)
+            if raw is not None and raw != ""
+            else float(DEFAULT_DECISION_HISTORY_LIMIT)
+        )
+    except (TypeError, ValueError):
+        number = float(DEFAULT_DECISION_HISTORY_LIMIT)
+    if not math.isfinite(number):
+        number = float(DEFAULT_DECISION_HISTORY_LIMIT)
+    value = int(round(number))
+    return max(MIN_DECISION_HISTORY_LIMIT, min(MAX_DECISION_HISTORY_LIMIT, value))
 
 
 def _parse_minutes(value: Any) -> int | None:
@@ -391,7 +284,7 @@ def _parse_range(value: Any) -> tuple[int, int] | None:
 
 
 def resolve_bands(schedule_conf: Any) -> dict[str, tuple[int, int]]:
-    """读取六档区间配置，缺失或非法项回落到默认值。
+    """读取五档区间配置，缺失或非法项回落到默认值。
 
     同时兼容三种写法：
         "bands": {"urgent": "0-5", ...}
@@ -414,6 +307,30 @@ def resolve_bands(schedule_conf: Any) -> dict[str, tuple[int, int]]:
             high = low
         result[band] = (low, high)
     return result
+
+
+def describe_bands(schedule_conf: Any = None) -> str:
+    """按当前档位区间配置生成给决策模型看的可选档位说明。
+
+    档位描述必须与实际配置一致：用户改了区间后模型仍按默认文案理解，
+    会选出让用户意外的间隔。
+    """
+
+    def _format_range(low: int, high: int) -> str:
+        if high <= low:
+            return f"约 {low} 分钟"
+        if low <= 0:
+            return f"{high} 分钟内"
+        return f"{low}-{high} 分钟"
+
+    bands = resolve_bands(schedule_conf)
+    lines: list[str] = []
+    for band in BAND_ORDER:
+        low, high = bands.get(band, DEFAULT_BANDS[band])
+        lines.append(f"- {band}：{_format_range(low, high)}")
+    lines.append("- random：随机间隔")
+    lines.append("- silence：不再主动开口")
+    return "\n".join(lines)
 
 
 def band_interval_seconds(
@@ -454,22 +371,29 @@ __all__ = [
     "BAND_SHORT",
     "BAND_SILENCE",
     "BAND_URGENT",
+    "DECISION_DELAY_KEY",
+    "DECISION_HISTORY_LIMIT_KEY",
     "DEFAULT_BAND",
     "DEFAULT_BANDS",
+    "DEFAULT_DECISION_DELAY_SECONDS",
+    "DEFAULT_DECISION_HISTORY_LIMIT",
+    "MAX_DECISION_DELAY_SECONDS",
+    "MAX_DECISION_HISTORY_LIMIT",
     "MIN_BAND_INTERVAL_SECONDS",
+    "MIN_DECISION_DELAY_SECONDS",
+    "MIN_DECISION_HISTORY_LIMIT",
     "STRATEGY_BAND",
     "STRATEGY_KEY",
     "STRATEGY_RANDOM",
     "band_interval_seconds",
     "band_label",
-    "has_band_tag",
+    "describe_bands",
     "is_random_band",
     "is_time_band",
     "normalize_band",
-    "parse_band_tag",
-    "parse_band_tag_attempted",
+    "parse_decision_band",
     "resolve_bands",
+    "resolve_decision_delay_seconds",
+    "resolve_decision_history_limit",
     "resolve_strategy",
-    "strip_band_from_chain",
-    "strip_band_tag",
 ]
