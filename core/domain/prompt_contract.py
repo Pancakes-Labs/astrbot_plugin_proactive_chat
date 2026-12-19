@@ -43,7 +43,6 @@ ROLE_TASK = "主动消息"
 ROLE_SCENE = "场景说明"
 ROLE_STYLE = "输出风格"
 ROLE_TOOL = "工具使用"
-ROLE_SCHEDULE = "调度协议"
 ROLE_SAFETY = "安全约束"
 # 兼容旧名：早期版本用单一 role 表示整段契约。
 ROLE_CONTRACT = ROLE_SAFETY
@@ -202,46 +201,6 @@ def build_instruction_text(body: str) -> str:
 
 
 # ----------------------------------------------------------------------
-# 后置契约：调度协议（仅在智能调度策略下插入）
-# ----------------------------------------------------------------------
-# 模型在写正文的同时选择下次主动消息的档位，好处是决策与正文出自同一次
-# 前向传播，天然言行一致（说了“明天见”就不会选 short）。
-# 只给档位枚举不给具体分钟数：分类任务可靠，回归任务不可靠。
-# 具体秒数由 schedule_band 在区间内随机取样，保留打散性。
-SCHEDULE_PROTOCOL_CONTRACT = (
-    "[调度协议]\n"
-    "正文写完后，另起一行单独输出一个调度标签，格式固定为：\n"
-    '<next band="档位"/>\n'
-    "可选档位：\n"
-    "urgent：几分钟\n"
-    "short：十来分钟\n"
-    "mid：半小时到一小时\n"
-    "long：一两小时\n"
-    "rest：几小时或更久\n"
-    "random：随机时间\n"
-    "silence：不再主动开口\n"
-    "选择依据：\n"
-    "1. 对话里提到的时间线索优先。\n"
-    "2. 如果提到了具体时间，大致档位要保持一致。没有则按语境选择。\n"
-    "3. 标签只出现在最后一行，正文里不要复述标签，也不要解释你的选择。"
-)
-
-# 工具循环模式下的等价说明：档位通过工具传递，不走文本标签。
-SCHEDULE_PROTOCOL_CONTRACT_TOOL_MODE = (
-    "[调度协议]\n"
-    "提交消息时，另起一行单独输出一个调度标签，格式固定为：\n"
-    '<next band="档位"/>\n'
-    "可选档位：\n"
-    "- urgent：几分钟 / short：十来分钟 / mid：半小时到一小时\n"
-    "- long：一两小时 / rest：几小时或更久 / random：随机时间 / silence：不再主动开口\n"
-    "选择依据：\n"
-    "1. 对话里提到的时间线索优先。\n"
-    "2. 如果提到了具体时间，大致档位要保持一致。没有则按语境选择。\n"
-    "3. 标签只输出一次，正文里不要复述标签，也不要解释你的选择。"
-)
-
-
-# ----------------------------------------------------------------------
 # 后置契约：工具使用说明（仅在开启链式工具调用时插入）
 # ----------------------------------------------------------------------
 # 模型不会凭空知道"主动消息场景下必须用工具交付"：它默认以为直接输出文本
@@ -380,48 +339,13 @@ def build_tool_blocks(*, tool_enabled: bool = False) -> list[dict[str, Any]]:
     ]
 
 
-def build_schedule_blocks(
-    *, schedule_protocol: bool = False, tool_enabled: bool = False
-) -> list[dict[str, Any]]:
-    """构建调度协议块；未启用智能调度策略时返回空列表。"""
-    if not schedule_protocol:
-        return []
-    text = (
-        SCHEDULE_PROTOCOL_CONTRACT_TOOL_MODE
-        if tool_enabled
-        else SCHEDULE_PROTOCOL_CONTRACT
-    )
-    if not text.strip():
-        return []
-    return [
-        {
-            "role": ROLE_SCHEDULE,
-            "text": text,
-            "source": "prompt_contract:schedule",
-            "metadata": {"contract_version": CONTRACT_VERSION, "layer": "schedule"},
-        }
-    ]
-
-
-# 开启调度协议时给安全约束补的例外条款。
-SCHEDULE_TAG_ALLOWANCE = (
-    '\n4. 例外：调度协议要求的 <next band="档位"/> 标签属于允许的输出格式，'
-    "请按调度协议输出；其它工具调用标记与特殊标记仍按上文禁止。"
-)
-
-
-def build_safety_blocks(
-    *, tool_enabled: bool = False, schedule_protocol: bool = False
-) -> list[dict[str, Any]]:
+def build_safety_blocks(*, tool_enabled: bool = False) -> list[dict[str, Any]]:
     """构建安全约束块，永远追加在最后且不可被覆盖。
 
     tool_enabled 决定工具条款：关闭时禁止调用工具，开启时允许原生调用
     但仍禁止文本形式的标记泄漏。
-    schedule_protocol 开启时明确放行调度标签，避免与调度协议自相矛盾。
     """
     text = SAFETY_CONTRACT_TOOL_MODE if tool_enabled else SAFETY_CONTRACT
-    if schedule_protocol:
-        text = text + SCHEDULE_TAG_ALLOWANCE
     if not text.strip():
         return []
     return [
@@ -441,19 +365,14 @@ def build_prompt_layers(
     custom_style: str = "",
     tool_enabled: bool = False,
     source_names=None,
-    schedule_protocol: bool = False,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
     """返回 (前置层, 后置层) 两段。
 
     顺序为：[系统任务] -> [场景 + 你在参考什么] -> [输出风格]
-        -> [工具使用]（可选）-> 用户模板（调用方插入点）
-        -> [调度协议]（可选）-> [安全约束]
+        -> [工具使用]（可选）-> 用户模板（调用方插入点）-> [安全约束]
 
     分成两段返回，调用方在中间插入用户模板即可，不会摆错位置。
     用户模板紧贴生成点：模型对末尾注意力最强，任务放中间会被约束段冲淡。
-
-    调度协议紧随用户模板之后：它约束的是交卷格式，属于生成动作的一部分，
-    放在风格段之后会让模型以为它不属于输出规范。
 
     source_names 给出时，参考说明按实际启用的来源集合生成。
     """
@@ -462,16 +381,7 @@ def build_prompt_layers(
     tail.extend(build_scene_blocks(session_type, context_source_mode, source_names))
     tail.extend(build_style_blocks(custom_style=custom_style))
     tail.extend(build_tool_blocks(tool_enabled=tool_enabled))
-    tail.extend(
-        build_schedule_blocks(
-            schedule_protocol=schedule_protocol, tool_enabled=tool_enabled
-        )
-    )
-    tail.extend(
-        build_safety_blocks(
-            tool_enabled=tool_enabled, schedule_protocol=schedule_protocol
-        )
-    )
+    tail.extend(build_safety_blocks(tool_enabled=tool_enabled))
     return head, tail
 
 
@@ -479,18 +389,12 @@ def build_output_blocks(
     *,
     custom_style: str = "",
     tool_enabled: bool = False,
-    schedule_protocol: bool = False,
 ) -> list[dict[str, Any]]:
     """只取后置约束段（供只需要约束层的调用方使用）。"""
     return (
         build_style_blocks(custom_style=custom_style)
         + build_tool_blocks(tool_enabled=tool_enabled)
-        + build_schedule_blocks(
-            schedule_protocol=schedule_protocol, tool_enabled=tool_enabled
-        )
-        + build_safety_blocks(
-            tool_enabled=tool_enabled, schedule_protocol=schedule_protocol
-        )
+        + build_safety_blocks(tool_enabled=tool_enabled)
     )
 
 
@@ -506,21 +410,17 @@ __all__ = [
     "ROLE_CONTRACT",
     "ROLE_SAFETY",
     "ROLE_SCENE",
-    "ROLE_SCHEDULE",
     "ROLE_STYLE",
     "ROLE_TASK",
     "ROLE_TOOL",
     "SAFETY_CONTRACT",
     "SAFETY_CONTRACT_TOOL_MODE",
-    "SCHEDULE_PROTOCOL_CONTRACT",
-    "SCHEDULE_PROTOCOL_CONTRACT_TOOL_MODE",
     "SCENE_PROMPT_FALLBACK",
     "SCENE_PROMPTS",
     "SEMANTIC_CONTRACT",
     "STYLE_CONTRACT",
     "TOOL_LOOP_CONTRACT",
     "build_instruction_text",
-    "build_schedule_blocks",
     "build_output_blocks",
     "build_prompt_layers",
     "build_safety_blocks",
