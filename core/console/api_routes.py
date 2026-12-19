@@ -1050,6 +1050,10 @@ class ApiRoutes:
                     removed = True
                 except Exception:
                     pass
+                # 取消任务同时撤销尚未触发的档位决策，避免它把已取消的排期覆盖回来。
+                decision_service = getattr(plugin, "band_decision_service", None)
+                if decision_service is not None:
+                    decision_service.cancel(normalized)
                 if normalized in plugin.session_data:
                     plugin.session_data[normalized].pop("next_trigger_time", None)
                     # 任务已取消：预选随本轮排期一起失效，避免遗留幽灵预选。

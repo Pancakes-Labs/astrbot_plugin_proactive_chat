@@ -154,6 +154,9 @@ class EventHandlers:
             normalized_session_id
         )
         if not session_config or not session_config.get(ENABLED_KEY, False):
+            decision_service = getattr(self.plugin, "band_decision_service", None)
+            if decision_service is not None:
+                decision_service.cancel(normalized_session_id)
             logger.debug(
                 f"[主动消息] {self.plugin.session_service.get_session_log_str(session_id, session_config)} 未启用或配置无效，跳过处理喵。"
             )
