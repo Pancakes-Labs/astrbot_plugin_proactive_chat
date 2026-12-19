@@ -28,15 +28,9 @@ from ..domain.history_marker import (
     normalize_archive_mode,
 )
 from ..domain.request_context import ProactiveContext
-from ..domain.schedule_band import (
-    BAND_RANDOM,
-    BAND_SILENCE,
-    STRATEGY_BAND,
-    resolve_strategy,
-)
+from ..domain.schedule_band import BAND_SILENCE
 from ..domain.session_key import is_friend_type, is_group_type
 from ..features.feature_manifest import build_default_features
-from ..services.scheduler_service import MUTE_MODE_INDEFINITE
 from .feature_registry import FeatureRegistry
 from .flow_context import build_context
 from .pipeline_runner import PipelineRunner
@@ -370,81 +364,22 @@ class FlowOrchestrator:
                 if not session_config:
                     return
 
-                # 模型自报的档位是本轮生成的产物，在这里消费。
-                # 只有智能调度策略下才承认它：随机策略若也采信，模型只要输出
-                # 一个标签就能绕过用户配置的 min/max 区间。
-                band = ""
                 schedule_conf = session_config.get("schedule_settings", {})
                 session_payload = plugin.session_data.setdefault(
                     normalized_session_id, {}
                 )
-                # 本轮开始后用户是否发过言。
-                last_user_time = 0.0
-                try:
-                    last_user_time = float(
-                        plugin.last_message_times.get(normalized_session_id, 0) or 0
-                    )
-                except (TypeError, ValueError):
-                    last_user_time = 0.0
-                if last_user_time <= 0:
-                    try:
-                        last_user_time = float(
-                            session_payload.get("last_message_time", 0) or 0
-                        )
-                    except (TypeError, ValueError):
-                        last_user_time = 0.0
-                user_spoke = last_user_time > float(ctx.started_at or 0)
-
-                if resolve_strategy(schedule_conf) == STRATEGY_BAND:
-                    band = str(getattr(ctx.outcome, "next_band", "") or "")
-                    self._track_band_compliance(
-                        normalized_session_id,
-                        session_config,
-                        session_payload,
-                        band=band,
-                        attempted=bool(getattr(ctx.outcome, "band_attempted", False)),
-                    )
-                if band == BAND_SILENCE and user_spoke:
-                    band = ""
-                    logger.info(
-                        f"[主动消息] {plugin.session_service.get_session_log_str(normalized_session_id, session_config)} "
-                        "在本轮期间收到了用户新消息，忽略本次静默决定喵。"
-                    )
-                elif band and band != BAND_SILENCE:
-                    session_payload["last_schedule_band"] = band
-
-                if band == BAND_SILENCE:
-                    # 静默只影响下一次排期：本轮消息已经发出，这里不再登记 job。
-                    # 解除条件只有一个 —— 用户下次开口，由 on_friend_message 清除。
-                    # 残留的调度字段与定时任务必须清掉，否则重启或倒计时会造出幽灵任务。
-                    plugin.scheduler_service.clear_session_schedule_state(
-                        normalized_session_id, keep_mute=False
-                    )
-                    try:
-                        plugin.scheduler.remove_job(normalized_session_id)
-                    except Exception:
-                        pass
-                    plugin.scheduler_service.purge_related_jobs(normalized_session_id)
-                    plugin.scheduler_service.apply_mute(
-                        session_payload,
-                        mode=MUTE_MODE_INDEFINITE,
-                        reason="model_silence",
-                    )
-                    session_payload["last_schedule_band"] = BAND_SILENCE
-                    logger.info(
-                        f"[主动消息] {plugin.session_service.get_session_log_str(normalized_session_id, session_config)} "
-                        "的模型判定不再主动开口，已进入静默态，等待用户下次发言唤醒喵。"
-                    )
-                elif plugin.scheduler_service.is_muted(session_payload):
+                if plugin.scheduler_service.is_muted(session_payload):
                     # 另一个并发运行可能刚把会话置为静默：不再登记任务。
                     logger.info(
                         f"[主动消息] {plugin.session_service.get_session_log_str(normalized_session_id, session_config)} "
                         "当前处于静默态，跳过本次排期喵。"
                     )
                 else:
-                    if not band:
-                        # 回退随机时清掉旧档位，避免卡片继续展示上一轮的档位。
-                        session_payload.pop("last_schedule_band", None)
+                    # 上一轮档位已被本轮消费：留档供决策模型参考，再清展示值。
+                    previous_band = str(session_payload.get("last_schedule_band") or "")
+                    if previous_band and previous_band != BAND_SILENCE:
+                        session_payload["previous_schedule_band"] = previous_band
+                    session_payload.pop("last_schedule_band", None)
                     (
                         run_date,
                         scheduled_at,
@@ -452,9 +387,7 @@ class FlowOrchestrator:
                         max_interval,
                         random_interval,
                         next_trigger_time,
-                    ) = plugin.scheduler_service.compute_next_trigger(
-                        schedule_conf, band or None
-                    )
+                    ) = plugin.scheduler_service.compute_next_trigger(schedule_conf)
 
                     session_payload["next_trigger_time"] = next_trigger_time
                     session_payload["last_scheduled_at"] = scheduled_at
@@ -467,7 +400,6 @@ class FlowOrchestrator:
                         "run_date": run_date,
                         "scheduled_at": scheduled_at,
                         "session_config": session_config,
-                        "band": band,
                     }
 
             # 放在锁内完成。
@@ -481,53 +413,19 @@ class FlowOrchestrator:
             await plugin.storage_service.save_data()
 
         if scheduled_job_payload is not None:
-            band = scheduled_job_payload.get("band") or ""
-            if band and band != BAND_RANDOM:
-                band_hint = f"（档位 {band}）"
-            elif band == BAND_RANDOM:
-                band_hint = "（模型指定随机间隔）"
-            else:
-                band_hint = "（随机间隔）"
             logger.info(
-                f"[主动消息] 已为 {plugin.session_service.get_session_log_str(normalized_session_id, scheduled_job_payload['session_config'])} 安排下一次主动消息喵{band_hint}，时间：{scheduled_job_payload['run_date'].strftime('%Y-%m-%d %H:%M:%S')} 喵。"
+                f"[主动消息] 已为 {plugin.session_service.get_session_log_str(normalized_session_id, scheduled_job_payload['session_config'])} 安排下一次主动消息喵，时间：{scheduled_job_payload['run_date'].strftime('%Y-%m-%d %H:%M:%S')} 喵。"
             )
+            # 智能调度：先登记兜底排期，再在安静一段延迟后由决策模型覆盖档位。
+            decision_service = getattr(plugin, "band_decision_service", None)
+            if decision_service is not None:
+                try:
+                    decision_service.request_decision(normalized_session_id)
+                except Exception as e:  # noqa: BLE001 - 决策调度失败不影响兜底排期
+                    logger.warning(f"[主动消息] 请求调度档位决策失败喵: {e}")
 
         # 群聊由沉默倒计时驱动，不依赖持久化调度字段，故在成功发送后清理残留状态。
         await self._cleanup_group_schedule_state(normalized_session_id)
-
-    # 连续多少轮尝试了但没解析出档位判定为不遵守协议。
-    BAND_COMPLIANCE_WARN_THRESHOLD = 3
-
-    def _track_band_compliance(
-        self,
-        session_id: str,
-        session_config: dict,
-        session_payload: dict,
-        *,
-        band: str,
-        attempted: bool,
-    ) -> None:
-        """累计调度协议的遵循情况，连续失败时显式告警。"""
-        plugin = self.plugin
-        if band:
-            # 成功解析即清零：偶发失败不该持续告警。
-            session_payload.pop("band_parse_failures", None)
-            session_payload["band_compliance_ok"] = True
-            return
-
-        session_payload["band_compliance_ok"] = False
-        if not attempted:
-            # 没尝试就当作「本轮无表态」，不打断连续失败的累计。
-            return
-
-        failures = int(session_payload.get("band_parse_failures", 0) or 0) + 1
-        session_payload["band_parse_failures"] = failures
-        if failures >= self.BAND_COMPLIANCE_WARN_THRESHOLD:
-            logger.warning(
-                f"[主动消息] {plugin.session_service.get_session_log_str(session_id, session_config)} "
-                f"已连续 {failures} 轮输出了调度标签但无法解析，"
-                "当前按随机间隔排期。请检查模型的输出格式，或改用随机调度模式喵。"
-            )
 
     async def _allocate_archive_index(self, ctx: ProactiveContext) -> int:
         """在锁内基于会话实际计数分配本轮序号。"""
