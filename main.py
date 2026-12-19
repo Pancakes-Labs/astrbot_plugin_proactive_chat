@@ -22,6 +22,7 @@ from .core.domain.domain_enums import TriggerSource
 from .core.pipeline.flow_orchestrator import FlowOrchestrator
 from .core.remote.notification_center import NotificationCenter
 from .core.remote.telemetry_manager import TelemetryManager
+from .core.services.band_decision_service import BandDecisionService
 from .core.services.config_assembly_service import ConfigAssemblyService
 from .core.services.config_service import ConfigService
 from .core.services.context_service import ContextService
@@ -75,6 +76,8 @@ class ProactiveChatPlugin(star.Star):
         # 配置装配：汇总 Feature 自带配置声明并执行一次性数据迁移。
         self.config_assembly_service = ConfigAssemblyService(self)
         self.scheduler_service = SchedulerService(self)
+        # 智能调度档位决策：安静一段时间后调用决策模型给出下一次间隔档位。
+        self.band_decision_service = BandDecisionService(self)
         # 提示词预选：排期时抽好模板，生成时按 id 复用，与调度解耦。
         self.prompt_preset_service = PromptPresetService(self)
         self.context_service = ContextService(self)
