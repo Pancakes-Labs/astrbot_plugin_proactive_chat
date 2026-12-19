@@ -289,10 +289,19 @@
         const minSeconds = Number(job.last_schedule_min_interval_seconds) || 0;
         const maxSeconds = Number(job.last_schedule_max_interval_seconds) || 0;
         // 档位取样是随机秒数，不保证整分钟：非整分钟保留秒级精度，避免四舍五入失真。
+        // 顺延免打扰后的等待可能长达数小时，统一转成「X 小时 Y 分钟」这类可读格式。
         const formatSecondsText = (seconds) => {
             if (!(seconds > 0)) return '';
-            if (seconds % 60 === 0) return `${Math.max(1, Math.round(seconds / 60))} 分钟`;
-            return `${Math.max(1, Math.round(seconds))} 秒`;
+            const total = Math.max(1, Math.round(seconds));
+            if (total < 60) return `${total} 秒`;
+            if (typeof window.formatDuration === 'function') {
+                const text = window.formatDuration(total, {
+                    compact: false,
+                    maxUnits: total >= 3600 ? 2 : 3,
+                });
+                if (text) return text;
+            }
+            return `${total} 秒`;
         };
         const hasRoundInterval = minSeconds > 0 || maxSeconds > 0;
         const minMinutes = Number(job.schedule_min_interval_minutes) || 0;
@@ -327,12 +336,18 @@
             intervalText = '未配置';
         }
         // 档位行：random 策略下不参与取样，需与「未记录」区分开。
-        // 解析失败告警只对档位模式生效，切回随机后不再误报。
+        // 决策失败告警只对智能调度生效，切回随机后不再误报。
         let bandText = '未参与（随机间隔）';
         let bandWarning = false;
         if (job.schedule_strategy === 'band') {
-            bandText = bandLabel || '未记录（本轮为随机间隔）';
-            bandWarning = Number(job.band_parse_failures) > 0;
+            if (job.band_decision_pending) {
+                bandText = '等待决策模型分析…';
+            } else if (bandLabel) {
+                bandText = bandLabel;
+            } else {
+                bandText = '尚未决策（当前为兜底随机间隔）';
+            }
+            bandWarning = Number(job.band_decision_failures) > 0;
         }
 
         // 免打扰支持多时段：拆分后逐段格式化，非法片段原样展示便于排查配置错误。
@@ -387,7 +402,8 @@
             intervalText: intervalText,
             bandText: bandText,
             bandWarning: bandWarning,
-            bandParseFailures: Number(job.band_parse_failures) || 0,
+            bandDecisionFailures: Number(job.band_decision_failures) || 0,
+            bandDecisionPending: Boolean(job.band_decision_pending),
             quietText: quietText,
             promptPresetPicked: presetSpec.picked,
             promptPresetName: presetSpec.name,
