@@ -289,6 +289,21 @@ class PromptPresetService:
         )
         return template
 
+    def retarget_round(self, session_id: str, scheduled_at: float | None) -> bool:
+        """把当前预选的轮次标识同步为新的排期时刻。
+
+        决策覆盖排期只改触发时间不改模板，轮次标识不同步会让生成时
+        把预选当成上一轮遗留直接丢弃。
+        """
+        payload = self._session_payload(session_id)
+        if payload is None:
+            return False
+        preset = payload.get(PROMPT_PRESET_KEY)
+        if not isinstance(preset, dict):
+            return False
+        preset["round_token"] = self._round_token(scheduled_at)
+        return True
+
     def clear(self, session_id: str) -> bool:
         """移除预选记录。
 

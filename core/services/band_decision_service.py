@@ -66,6 +66,8 @@ class BandDecisionService:
         self._generations: dict[str, int] = {}
         # 会话 -> 决策定时器
         self._timers: dict[str, asyncio.TimerHandle] = {}
+        # 会话 -> 正在执行的决策代次：模型调用与写回期间持有。
+        self._active: dict[str, int] = {}
 
     # ------------------------------------------------------------------
     # 定时器管理
@@ -89,17 +91,20 @@ class BandDecisionService:
         normalized = self.plugin.session_service.normalize_session_id(session_id)
         self._next_generation(normalized)
         self._cancel_timer(normalized)
+        self._active.pop(normalized, None)
 
     def cancel_all(self) -> None:
-        """插件终止时取消全部决策定时器。"""
-        for session_id in list(self._timers.keys()):
+        """插件终止时取消全部决策定时器并使执行中的决策失效。"""
+        targets = set(self._timers) | set(self._active) | set(self._generations)
+        for session_id in targets:
             self._next_generation(session_id)
             self._cancel_timer(session_id)
+            self._active.pop(session_id, None)
 
     def is_scheduled(self, session_id: str) -> bool:
-        """该会话当前是否有待执行的决策定时器。"""
+        """该会话当前是否有等待中或执行中的决策。"""
         normalized = self.plugin.session_service.normalize_session_id(session_id)
-        return normalized in self._timers
+        return normalized in self._timers or normalized in self._active
 
     def request_decision(self, session_id: str) -> bool:
         """为会话安排一次延迟决策；不满足条件时返回 False。
@@ -137,8 +142,18 @@ class BandDecisionService:
             self.cancel(normalized)
             return False
 
+        # 排期任务已被取消时不再发起决策，避免把已取消的排期重新登记回来。
+        scheduler = getattr(plugin, "scheduler", None)
+        if scheduler is not None:
+            try:
+                if scheduler.get_job(normalized) is None:
+                    return False
+            except Exception:
+                pass
+
         delay_seconds = resolve_decision_delay_seconds(schedule_conf)
         self._cancel_timer(normalized)
+        self._active.pop(normalized, None)
         generation = self._next_generation(normalized)
         # 记录决策发起时用户最后发言时间：决策期间用户再发言则作废本次结果。
         user_marker = self._last_user_message_time(normalized)
@@ -147,6 +162,7 @@ class BandDecisionService:
             if self._generations.get(captured) != token:
                 return
             self._timers.pop(captured, None)
+            self._active[captured] = token
             plugin._track_task(
                 asyncio.create_task(self._run_decision(captured, token, marker))
             )
@@ -172,59 +188,74 @@ class BandDecisionService:
     ) -> None:
         """调用决策模型并根据结果覆盖排期。"""
         plugin = self.plugin
-        if getattr(plugin, "_terminating", False):
-            return
-
-        session_config = plugin.config_service.get_session_config(session_id)
-        if not session_config or not session_config.get(ENABLED_KEY, False):
-            return
-        schedule_conf = session_config.get("schedule_settings") or {}
-        if resolve_strategy(schedule_conf) != STRATEGY_BAND:
-            return
-        if self._in_quiet_hours(schedule_conf):
-            return
-
-        if self._generations.get(session_id) != generation:
-            return
-        if plugin.scheduler_service.is_muted(plugin.session_data.get(session_id)):
-            return
-        # 决策期间用户又发言：交给新一次决策，丢弃本次结果。
-        if self._last_user_message_time(session_id) > float(user_marker or 0):
-            logger.debug(
-                f"[主动消息] {plugin.session_service.get_session_log_str(session_id, session_config)} "
-                "的调度档位决策期间出现新消息，放弃本次结果喵。"
-            )
-            return
-
         try:
-            band, raw_text = await self._ask_decision_model(session_id, session_config)
-        except Exception as e:  # noqa: BLE001 - 决策失败不能中断排期
-            logger.warning(
-                f"[主动消息] {plugin.session_service.get_session_log_str(session_id, session_config)} "
-                f"的调度档位决策调用失败，保留兜底排期喵: {e}"
+            if getattr(plugin, "_terminating", False):
+                return
+
+            session_config = plugin.config_service.get_session_config(session_id)
+            if not session_config or not session_config.get(ENABLED_KEY, False):
+                return
+            schedule_conf = session_config.get("schedule_settings") or {}
+            if resolve_strategy(schedule_conf) != STRATEGY_BAND:
+                return
+            if self._in_quiet_hours(schedule_conf):
+                return
+
+            if self._generations.get(session_id) != generation:
+                return
+            if plugin.scheduler_service.is_muted(plugin.session_data.get(session_id)):
+                return
+            # 决策期间用户又发言：交给新一次决策，丢弃本次结果。
+            if self._last_user_message_time(session_id) > float(user_marker or 0):
+                logger.debug(
+                    f"[主动消息] {plugin.session_service.get_session_log_str(session_id, session_config)} "
+                    "的调度档位决策期间出现新消息，放弃本次结果喵。"
+                )
+                return
+
+            try:
+                decision = await self._ask_decision_model(session_id, session_config)
+            except Exception as e:  # noqa: BLE001 - 决策失败不能中断排期
+                logger.warning(
+                    f"[主动消息] {plugin.session_service.get_session_log_str(session_id, session_config)} "
+                    f"的调度档位决策调用失败，保留兜底排期喵: {e}"
+                )
+                logger.debug(traceback.format_exc())
+                decision = ("", "")
+
+            if decision is None:
+                # 聊天历史读取失败：不应用决策，保留兜底排期。
+                return
+
+            if getattr(plugin, "_terminating", False):
+                return
+            band, raw_text = decision
+            await self._apply_decision(
+                session_id, generation, user_marker, band, raw_text
             )
-            logger.debug(traceback.format_exc())
-            band, raw_text = "", ""
-
-        if self._generations.get(session_id) != generation:
-            return
-        if plugin.scheduler_service.is_muted(plugin.session_data.get(session_id)):
-            return
-        if self._last_user_message_time(session_id) > float(user_marker or 0):
-            return
-
-        await self._apply_decision(
-            session_id, session_config, schedule_conf, band, raw_text
-        )
+        finally:
+            if self._active.get(session_id) == generation:
+                self._active.pop(session_id, None)
 
     async def _ask_decision_model(
         self, session_id: str, session_config: dict
-    ) -> tuple[str, str]:
-        """构造决策提示词并调用 decisions 场景模型。"""
+    ) -> tuple[str, str] | None:
+        """构造决策提示词并调用 decisions 场景模型。
+
+        返回 None 表示历史读取失败，调用方应保留兜底排期。
+        """
         plugin = self.plugin
         schedule_conf = session_config.get("schedule_settings") or {}
         history_limit = resolve_decision_history_limit(schedule_conf)
-        history_text = await self._load_history_text(session_id, history_limit)
+        history_text, history_failed = await self._load_history_text(
+            session_id, history_limit
+        )
+        if history_failed:
+            logger.warning(
+                f"[主动消息] {plugin.session_service.get_session_log_str(session_id, session_config)} "
+                "的调度档位决策读取聊天历史失败，保留兜底排期喵。"
+            )
+            return None
         session_info = plugin.session_data.get(session_id) or {}
         try:
             unanswered_count = int(session_info.get("unanswered_count", 0) or 0)
@@ -270,8 +301,11 @@ class BandDecisionService:
         )
         return band, raw_text
 
-    async def _load_history_text(self, session_id: str, limit: int) -> str:
+    async def _load_history_text(self, session_id: str, limit: int) -> tuple[str, bool]:
         """只读读取最近对话历史并格式化为决策用文本。
+
+        返回 (文本, 是否读取失败)：
+        前者保留兜底排期，后者允许模型按无历史做决定。
 
         决策模型是旁路分析，绝不能创建新对话或改动会话状态，
         因此这里直接用 conversation_manager 读取现有对话。
@@ -281,28 +315,28 @@ class BandDecisionService:
             getattr(plugin, "context", None), "conversation_manager", None
         )
         if manager is None:
-            return ""
+            return "", False
         try:
             conversation_id = await manager.get_curr_conversation_id(session_id)
-        except Exception as e:  # noqa: BLE001 - 读历史失败按空历史处理
+        except Exception as e:  # noqa: BLE001
             logger.debug(f"[主动消息] 决策读取对话 ID 失败喵: {e}")
-            return ""
+            return "", True
         if not conversation_id:
-            return ""
+            return "", False
 
         try:
             conversation = await manager.get_conversation(session_id, conversation_id)
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[主动消息] 决策读取对话内容失败喵: {e}")
-            return ""
+            return "", True
         if conversation is None:
-            return ""
+            return "", False
 
         try:
             records = await load_conversation_history(conversation)
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[主动消息] 决策读取对话历史失败喵: {e}")
-            return ""
+            return "", True
 
         lines: list[str] = []
         for record in records[-max(int(limit or 0), 1) :]:
@@ -322,7 +356,7 @@ class BandDecisionService:
                 continue
             speaker = "对方" if role == "user" else "我"
             lines.append(f"{speaker}: {text}")
-        return "\n".join(lines)
+        return "\n".join(lines), False
 
     # ------------------------------------------------------------------
     # 应用决策结果
@@ -330,20 +364,46 @@ class BandDecisionService:
     async def _apply_decision(
         self,
         session_id: str,
-        session_config: dict,
-        schedule_conf: dict,
+        generation: int,
+        user_marker: float,
         band: str,
         raw_text: str,
     ) -> None:
         """把决策档位写回会话状态并覆盖排期。"""
         plugin = self.plugin
-        session_log = plugin.session_service.get_session_log_str(
-            session_id, session_config
-        )
         broadcast_reason = ""
 
         async with plugin.data_lock:
+            if getattr(plugin, "_terminating", False):
+                return
+            if self._generations.get(session_id) != generation:
+                return
+            session_config = plugin.config_service.get_session_config(session_id)
+            if not session_config or not session_config.get(ENABLED_KEY, False):
+                return
+            schedule_conf = session_config.get("schedule_settings") or {}
+            if resolve_strategy(schedule_conf) != STRATEGY_BAND:
+                return
             session_payload = plugin.session_data.setdefault(session_id, {})
+            if plugin.scheduler_service.is_muted(session_payload):
+                return
+            if self._last_user_message_time(session_id) > float(user_marker or 0):
+                return
+            # 兜底任务已触发或已被移除时不再覆盖排期，避免与正在进行的运行重叠。
+            scheduler = getattr(plugin, "scheduler", None)
+            if scheduler is not None:
+                try:
+                    if scheduler.get_job(session_id) is None:
+                        logger.debug(
+                            f"[主动消息] {plugin.session_service.get_session_log_str(session_id, session_config)} "
+                            "的兜底任务已不存在，放弃本次调度档位决策结果喵。"
+                        )
+                        return
+                except Exception:
+                    pass
+            session_log = plugin.session_service.get_session_log_str(
+                session_id, session_config
+            )
 
             if not band:
                 # 失败只记计数，保留原有兜底排期，不影响下一次主动消息。
@@ -359,8 +419,6 @@ class BandDecisionService:
                     f"（连续失败 {failures} 次），本档位保留兜底排期喵。"
                 )
                 broadcast_reason = "band_decision_failed"
-            elif plugin.scheduler_service.is_muted(session_payload):
-                return
             else:
                 broadcast_reason = await self._apply_band_locked(
                     session_id,
@@ -451,6 +509,13 @@ class BandDecisionService:
             scheduled_at=scheduled_at,
             resample_preset=False,
         )
+        # 预选按排期时刻绑定轮次。
+        preset_service = getattr(plugin, "prompt_preset_service", None)
+        if preset_service is not None:
+            try:
+                preset_service.retarget_round(session_id, scheduled_at)
+            except Exception as e:  # noqa: BLE001 - 同步失败只影响预选复用
+                logger.debug(f"[主动消息] 同步预选轮次标识失败喵: {e}")
         await plugin.storage_service.save_data()
 
         label = band_label(band)
