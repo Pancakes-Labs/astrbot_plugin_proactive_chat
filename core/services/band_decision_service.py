@@ -223,15 +223,22 @@ class BandDecisionService:
                 logger.debug(traceback.format_exc())
                 decision = ("", "")
 
-            if decision is None:
-                # 聊天历史读取失败：不应用决策，保留兜底排期。
-                return
-
             if getattr(plugin, "_terminating", False):
                 return
-            band, raw_text = decision
+            if decision is None:
+                # 聊天历史读取失败：不应用模型结果，仅记录失败状态并保留兜底排期。
+                band, raw_text = "", ""
+                history_failed = True
+            else:
+                band, raw_text = decision
+                history_failed = False
             await self._apply_decision(
-                session_id, generation, user_marker, band, raw_text
+                session_id,
+                generation,
+                user_marker,
+                band,
+                raw_text,
+                failure_reason="history_failed" if history_failed else "",
             )
         finally:
             if self._active.get(session_id) == generation:
@@ -367,8 +374,14 @@ class BandDecisionService:
         user_marker: float,
         band: str,
         raw_text: str,
+        *,
+        failure_reason: str = "",
     ) -> None:
-        """把决策档位写回会话状态并覆盖排期。"""
+        """把决策档位写回会话状态并覆盖排期。
+
+        failure_reason 非空表示历史读取失败等前置失败：仅记录失败状态，
+        不应用模型结果，保留兜底排期。
+        """
         plugin = self.plugin
         broadcast_reason = ""
 
@@ -413,10 +426,16 @@ class BandDecisionService:
                 session_payload["band_decision_ok"] = False
                 session_payload["band_decision_at"] = time.time()
                 await plugin.storage_service.save_data()
-                logger.warning(
-                    f"[主动消息] {session_log} 的调度档位决策无法解析结果"
-                    f"（连续失败 {failures} 次），本档位保留兜底排期喵。"
-                )
+                if failure_reason == "history_failed":
+                    logger.warning(
+                        f"[主动消息] {session_log} 的调度档位决策读取聊天历史失败"
+                        f"（连续失败 {failures} 次），本档位保留兜底排期喵。"
+                    )
+                else:
+                    logger.warning(
+                        f"[主动消息] {session_log} 的调度档位决策无法解析结果"
+                        f"（连续失败 {failures} 次），本档位保留兜底排期喵。"
+                    )
                 broadcast_reason = "band_decision_failed"
             else:
                 broadcast_reason = await self._apply_band_locked(
