@@ -22,7 +22,7 @@ from ...utils.time_utils import (
     format_relative_age,
     is_quiet_time,
 )
-from ..adapters.astrbot_conversation import load_conversation_history
+from ..adapters.astrbot_conversation import try_load_conversation_history
 from ..domain.band_decision_prompt import (
     build_decision_system_prompt,
     build_decision_user_prompt,
@@ -332,10 +332,9 @@ class BandDecisionService:
         if conversation is None:
             return "", False
 
-        try:
-            records = await load_conversation_history(conversation)
-        except Exception as e:  # noqa: BLE001
-            logger.debug(f"[主动消息] 决策读取对话历史失败喵: {e}")
+        records, ok = await try_load_conversation_history(conversation)
+        if not ok:
+            logger.debug("[主动消息] 决策读取对话历史失败喵。")
             return "", True
 
         lines: list[str] = []
@@ -469,11 +468,6 @@ class BandDecisionService:
             await plugin.storage_service.save_data()
             return "band_decision"
 
-        session_payload["band_decision_failures"] = 0
-        session_payload["band_decision_ok"] = True
-        session_payload["band_decision_at"] = decided_at
-        session_payload["last_schedule_band"] = band
-
         (
             run_date,
             scheduled_at,
@@ -497,11 +491,7 @@ class BandDecisionService:
                 f"{run_date.strftime('%Y-%m-%d %H:%M:%S')} 喵。"
             )
 
-        session_payload["next_trigger_time"] = next_trigger_time
-        session_payload["last_scheduled_at"] = scheduled_at
-        session_payload["last_schedule_min_interval_seconds"] = min_interval
-        session_payload["last_schedule_max_interval_seconds"] = max_interval
-        session_payload["last_schedule_random_interval_seconds"] = random_interval
+        # 先登记任务再写状态字段：登记失败时旧兜底任务与旧状态保持一致。
         # 同一轮次只改触发时间：沿用已有提示词预选，避免重复抽一次模板。
         plugin.scheduler_service.add_chat_job(
             session_id,
@@ -509,6 +499,15 @@ class BandDecisionService:
             scheduled_at=scheduled_at,
             resample_preset=False,
         )
+        session_payload["next_trigger_time"] = next_trigger_time
+        session_payload["last_scheduled_at"] = scheduled_at
+        session_payload["last_schedule_min_interval_seconds"] = min_interval
+        session_payload["last_schedule_max_interval_seconds"] = max_interval
+        session_payload["last_schedule_random_interval_seconds"] = random_interval
+        session_payload["last_schedule_band"] = band
+        session_payload["band_decision_failures"] = 0
+        session_payload["band_decision_ok"] = True
+        session_payload["band_decision_at"] = decided_at
         # 预选按排期时刻绑定轮次。
         preset_service = getattr(plugin, "prompt_preset_service", None)
         if preset_service is not None:

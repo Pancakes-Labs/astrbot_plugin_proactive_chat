@@ -179,11 +179,10 @@ async def add_message_pair(
     )
 
 
-async def load_conversation_history(conversation: Any) -> list:
-    """从 conversation 对象解析对话历史列表。
+async def try_load_conversation_history(conversation: Any) -> tuple[list, bool]:
+    """从 conversation 对象解析对话历史，同时返回是否解析成功。
 
-    兼容 history 为字符串（JSON）或已反序列化列表两种形态；
-    解析失败或格式异常时一律回退为空列表。
+    解析失败或格式异常时第二项为 False，让调用方能区分有效空历史与历史损坏。
     """
     pure_history_messages: list = []
     if conversation and conversation.history:
@@ -196,8 +195,19 @@ async def load_conversation_history(conversation: Any) -> list:
                 pure_history_messages = conversation.history
         except (json.JSONDecodeError, TypeError):
             logger.warning("[主动消息] 解析历史记录失败，使用空历史喵。")
+            return [], False
 
     if not isinstance(pure_history_messages, list):
         logger.warning("[主动消息] 历史记录格式异常（非列表），已回退为空历史喵。")
-        pure_history_messages = []
-    return pure_history_messages
+        return [], False
+    return pure_history_messages, True
+
+
+async def load_conversation_history(conversation: Any) -> list:
+    """从 conversation 对象解析对话历史列表。
+
+    兼容 history 为字符串（JSON）或已反序列化列表两种形态；
+    解析失败或格式异常时回退为空列表。
+    """
+    records, _ok = await try_load_conversation_history(conversation)
+    return records
