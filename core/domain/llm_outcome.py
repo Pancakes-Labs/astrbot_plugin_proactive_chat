@@ -35,14 +35,6 @@ class LlmOutcome:
     final_user_prompt: str = ""
     # 工具调用轨迹（由链式工具调用产出，未开启时为空）。
     tool_calls: list[ToolCallRecord] = field(default_factory=list)
-    # 本轮模型自报的下次调度档位，空串表示没有可用档位，排期时回退到随机策略。
-    next_band: str = ""
-    # 档位来源：text_tag（正文标签解析）/ tool_call（工具调用）/ empty。
-    # 仅用于日志与排障，不参与排期决策。
-    band_source: str = ""
-    # 模型是否尝试输出过调度标签（含格式不合法或被打断的残片）。
-    # 用于统计协议遵循率：未遵守时显式告警。
-    band_attempted: bool = False
     # 是否由链式工具调用产出。下游据此关闭 DSML 载荷还原：
     # 工具产出的正文已经是干净文本，再还原会与真实发送内容重复。
     from_tool_loop: bool = False

@@ -23,9 +23,11 @@ from ..domain.config_keys import (
 )
 from ..domain.schedule_band import (
     BAND_SILENCE,
+    DECISION_FALLBACK_BUFFER_SECONDS,
     STRATEGY_BAND,
     band_interval_seconds,
     is_random_band,
+    resolve_decision_delay_seconds,
     resolve_strategy,
 )
 from ..domain.session_key import is_friend_type
@@ -339,9 +341,11 @@ class SchedulerService:
             "mute_until",
             "mute_reason",
             "last_schedule_band",
-            # 协议遵循计数也是调度态，切换随机模式后不应继续告警。
-            "band_parse_failures",
-            "band_compliance_ok",
+            # 决策结果与失败计数同样是排期态，切换随机模式后应一并清理。
+            "band_decision_at",
+            "band_decision_ok",
+            "band_decision_failures",
+            "previous_schedule_band",
         }
 
         changed = False
@@ -380,6 +384,16 @@ class SchedulerService:
             min_interval,
             int(schedule_conf.get("max_delay_minutes", 600)) * 60,
         )
+        # 智能调度下兜底排期不能早于决策窗口：给模型调用留出余量。
+        # 模型明确返回 random 时不再抬高，保证按用户配置的区间取样。
+        band_text = str(band or "")
+        if resolve_strategy(schedule_conf) == STRATEGY_BAND and not is_random_band(
+            band_text
+        ):
+            decision_seconds = resolve_decision_delay_seconds(schedule_conf)
+            fallback_min = decision_seconds + DECISION_FALLBACK_BUFFER_SECONDS
+            min_interval = max(min_interval, fallback_min)
+            max_interval = max(max_interval, min_interval)
 
         band_interval = band_interval_seconds(str(band or ""), schedule_conf)
         if band_interval > 0:
@@ -406,8 +420,13 @@ class SchedulerService:
             next_trigger_time,
         )
 
-    def purge_related_jobs(self, session_id: str) -> None:
-        """清理同一目标但不同 UMO 的调度任务，防止幽灵任务。"""
+    def purge_related_jobs(
+        self, session_id: str, *, exclude_id: str | None = None
+    ) -> None:
+        """清理同一目标但不同 UMO 的调度任务，防止幽灵任务。
+
+        exclude_id 给出时保留该任务。
+        """
         plugin = self.plugin
         parsed = plugin.session_service.parse_session_id(session_id)
         if not parsed:
@@ -418,6 +437,8 @@ class SchedulerService:
 
         for job in plugin.scheduler.get_jobs():
             job_id = str(job.id)
+            if exclude_id is not None and job_id == exclude_id:
+                continue
             job_parsed = plugin.session_service.parse_session_id(job_id)
             if not job_parsed:
                 continue
@@ -434,22 +455,29 @@ class SchedulerService:
         run_date: datetime,
         *,
         scheduled_at: float | None = None,
+        resample_preset: bool = True,
     ) -> None:
-        """规范化 session_id，清理同目标历史任务，预选模板并注册定时 job。"""
+        """规范化 session_id，清理同目标历史任务，预选模板并注册定时 job。
+
+        resample_preset=False 用于决策覆盖排期等同一轮次只改时间的场景：
+        此时沿用已有预选，避免为同一轮重复抽取一次模板。
+        """
         plugin = self.plugin
         normalized = plugin.session_service.normalize_session_id(run_session_id)
-        self.purge_related_jobs(normalized)
 
         if scheduled_at is None:
             session_info = plugin.session_data.get(normalized, {})
             if isinstance(session_info, dict):
                 scheduled_at = session_info.get("last_scheduled_at")
-        try:
-            plugin.prompt_preset_service.pick_for_session(
-                normalized, scheduled_at=scheduled_at
-            )
-        except Exception as e:  # noqa: BLE001 - 预选失败不应阻断排期
-            logger.warning(f"[主动消息] 预选提示词模板失败，生成时将现场抽取喵: {e}")
+        if resample_preset:
+            try:
+                plugin.prompt_preset_service.pick_for_session(
+                    normalized, scheduled_at=scheduled_at
+                )
+            except Exception as e:  # noqa: BLE001 - 预选失败不应阻断排期
+                logger.warning(
+                    f"[主动消息] 预选提示词模板失败，生成时将现场抽取喵: {e}"
+                )
 
         plugin.scheduler.add_job(
             plugin.check_and_chat,
@@ -460,6 +488,8 @@ class SchedulerService:
             replace_existing=True,
             misfire_grace_time=60,
         )
+        # 新任务注册成功后再清理同目标旧任务：注册失败时旧任务仍在。
+        self.purge_related_jobs(normalized, exclude_id=normalized)
 
     def has_related_persisted_task(self, session_id: str) -> bool:
         """判断同一目标是否存在仍可恢复的持久化任务（避免重复触发）。"""
@@ -719,6 +749,8 @@ class SchedulerService:
                     continue
 
                 self.add_chat_job(normalized_session_id, run_date)
+                # 恢复任务同样需要档位决策：决策定时器只在内存，重启后已丢失。
+                self._request_band_decision(normalized_session_id)
                 logger.info(
                     f"[主动消息] 已成功从文件恢复任务喵: {plugin.session_service.get_session_log_str(session_id, session_config)}, 执行时间: {run_date} 喵"
                 )
@@ -808,17 +840,11 @@ class SchedulerService:
                 # 计数被显式重置为 0，此前的「不可信」推断随之失效。
                 reset_payload.pop(UNTRUSTED_MARK_KEY, None)
 
-            # 用户发言触发重排时沿用上一轮模型自报的档位：这次发言不改变
-            # 「下次隔多久再开口」的量级，而新档位只能由下一次生成产出。
-            band = ""
-            if resolve_strategy(schedule_conf) == STRATEGY_BAND:
-                band = str(reset_payload.get("last_schedule_band") or "")
-                if band == BAND_SILENCE:
-                    # 静默档位不参与取样，按随机兜底处理。
-                    band = ""
-            if not band:
-                # 回退随机时清掉旧档位，避免卡片与历史占位符继续引用它。
-                reset_payload.pop("last_schedule_band", None)
+            # 上一轮档位已被本轮排期消费：先留档供决策模型参考，再清掉展示值。
+            previous_band = str(reset_payload.get("last_schedule_band") or "")
+            if previous_band and previous_band != BAND_SILENCE:
+                reset_payload["previous_schedule_band"] = previous_band
+            reset_payload.pop("last_schedule_band", None)
 
             (
                 run_date,
@@ -827,7 +853,7 @@ class SchedulerService:
                 max_interval,
                 random_interval,
                 next_trigger_time,
-            ) = self.compute_next_trigger(schedule_conf, band or None)
+            ) = self.compute_next_trigger(schedule_conf)
 
             # 先写会话数据再注册任务：预选需要读取本轮 scheduled_at 作为轮次标识。
             session_payload = plugin.session_data.setdefault(normalized_session_id, {})
@@ -845,7 +871,20 @@ class SchedulerService:
             )
 
             await plugin.storage_service.save_data()
-            return True
+
+        # 智能调度：兜底排期登记完成后再请求决策模型覆盖档位。
+        self._request_band_decision(normalized_session_id)
+        return True
+
+    def _request_band_decision(self, session_id: str) -> None:
+        """请求一次延迟的调度档位决策；决策服务缺失或异常时静默跳过。"""
+        service = getattr(self.plugin, "band_decision_service", None)
+        if service is None:
+            return
+        try:
+            service.request_decision(session_id)
+        except Exception as e:  # noqa: BLE001 - 决策调度失败不影响兜底排期
+            logger.warning(f"[主动消息] 请求调度档位决策失败喵: {e}")
 
     # ------------------------------------------------------------------
     # 群聊沉默计时
@@ -986,9 +1025,7 @@ class SchedulerService:
                     try:
                         plugin.scheduler.remove_job(normalized_session_id)
                     except Exception as remove_e:  # noqa: BLE001
-                        logger.warning(
-                            f"[主动消息] 回滚新增调度任务失败喵: {remove_e}"
-                        )
+                        logger.warning(f"[主动消息] 回滚新增调度任务失败喵: {remove_e}")
                 async with plugin.data_lock:
                     payload = plugin.session_data.get(normalized_session_id)
                     if not isinstance(payload, dict):
@@ -1004,9 +1041,7 @@ class SchedulerService:
                     try:
                         await plugin.storage_service.save_data()
                     except Exception as save_e:  # noqa: BLE001
-                        logger.warning(
-                            f"[主动消息] 回滚排期状态落盘失败喵: {save_e}"
-                        )
+                        logger.warning(f"[主动消息] 回滚排期状态落盘失败喵: {save_e}")
 
             if can_reschedule:
                 async with plugin.data_lock:
@@ -1324,6 +1359,8 @@ class SchedulerService:
                 )
 
                 self.add_chat_job(session_id, run_date, scheduled_at=scheduled_at)
+                # 自动触发同样是私聊排期入口：登记兜底任务后再请求档位决策。
+                self._request_band_decision(session_id)
 
                 logger.info(
                     f"[主动消息] {plugin.session_service.get_session_log_str(session_id, current_config)} 满足条件，自动触发任务已创建喵！执行时间 (非持久化): {run_date.strftime('%Y-%m-%d %H:%M:%S')} 喵"

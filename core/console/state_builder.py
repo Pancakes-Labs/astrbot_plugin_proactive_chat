@@ -607,8 +607,13 @@ class StateBuilder:
                     "last_schedule_band": last_band,
                     "last_schedule_band_label": band_label(last_band),
                     "schedule_strategy": resolve_strategy(schedule_settings),
-                    "band_parse_failures": int(
-                        session_data.get("band_parse_failures", 0) or 0
+                    "band_decision_failures": int(
+                        session_data.get("band_decision_failures", 0) or 0
+                    ),
+                    "band_decision_at": session_data.get("band_decision_at"),
+                    "band_decision_pending": bool(
+                        getattr(plugin, "band_decision_service", None)
+                        and plugin.band_decision_service.is_scheduled(session_id)
                     ),
                     "schedule_min_interval_minutes": schedule_settings.get(
                         "min_delay_minutes"

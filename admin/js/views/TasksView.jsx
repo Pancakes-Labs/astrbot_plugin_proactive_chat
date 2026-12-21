@@ -228,8 +228,8 @@ function TasksView({ onRefresh }) {
                                             value: task.bandText,
                                             warning: task.bandWarning,
                                             title: task.bandWarning
-                                                ? `模型已连续 ${task.bandParseFailures} 轮输出无法解析的调度标签，当前按随机间隔排期`
-                                                : '模型本轮自报的间隔档位',
+                                                ? `决策模型已连续 ${task.bandDecisionFailures} 次无法给出有效档位，当前按兜底随机间隔排期`
+                                                : '决策模型根据会话历史给出的下次间隔档位',
                                         },
                                         { label: '发送延迟', value: task.intervalText },
                                         { label: '免打扰时段', value: task.quietText },

@@ -321,6 +321,14 @@ class LifecycleService:
             except Exception as e:
                 logger.error(f"[主动消息] 关闭调度器时出错喵: {e}")
 
+        # 取消所有调度档位决策定时器。
+        decision_service = getattr(plugin, "band_decision_service", None)
+        if decision_service is not None:
+            try:
+                decision_service.cancel_all()
+            except Exception as e:
+                logger.warning(f"[主动消息] 取消调度档位决策定时器时出错喵: {e}")
+
         # 取消所有群聊沉默计时器。
         timer_count = len(plugin.group_timers)
         for session_id, timer in list(plugin.group_timers.items()):
