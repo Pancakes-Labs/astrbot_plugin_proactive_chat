@@ -13,6 +13,7 @@ from astrbot.api import logger
 from astrbot.core.message.components import Plain, Record
 from astrbot.core.message.message_event_result import MessageChain
 
+from ..adapters.astrbot_event import create_background_task
 from ..domain.delivery_plan import (
     BATCH_MEDIA,
     DeliveryBatch,
@@ -419,7 +420,7 @@ class DeliveryExecutor:
             logger.error(f"[主动消息] 手动TTS流程发生异常喵: {e}")
             if plugin.telemetry and plugin.telemetry.enabled:
                 plugin._track_task(
-                    asyncio.create_task(
+                    create_background_task(
                         plugin.telemetry.track_error(
                             e,
                             module="core.services.delivery_executor._send_tts",

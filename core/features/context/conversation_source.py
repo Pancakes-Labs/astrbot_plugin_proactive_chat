@@ -12,12 +12,12 @@
 
 from __future__ import annotations
 
-import asyncio
 import time
 from typing import Any
 
 from astrbot.api import logger
 
+from ...adapters.astrbot_event import create_background_task, proactive_event_context
 from ...domain.context_block import BlockKind, ContextBlock
 from ...domain.context_source import mode_label, normalize_mode
 from ...domain.domain_enums import HookPoint, StageResult
@@ -114,6 +114,8 @@ class ContextStage(BaseStage):
         ctx.session_id = request_session_id
         ctx.session = plugin.session_service.build_session_key(request_session_id)
         ctx.event = plugin.sender_service.build_proactive_event(request_session_id)
+        if ctx.event is not None and ctx.event_scope is not None:
+            ctx.event_scope.enter_context(proactive_event_context(ctx.event))
 
         # 记录任务开始状态快照，用于检测 LLM 生成窗口内是否出现用户新消息。
         ctx.start_state = {
@@ -249,7 +251,7 @@ def _track_prepared(
     )
 
     plugin._track_task(
-        asyncio.create_task(
+        create_background_task(
             plugin.telemetry.track_feature(
                 "llm_context_prepared",
                 {

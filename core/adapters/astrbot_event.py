@@ -5,10 +5,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import inspect
 import traceback
 import uuid
-from typing import Any
+from collections.abc import Coroutine, Iterator
+from contextlib import ExitStack, contextmanager
+from contextvars import Context, copy_context
+from typing import Any, TypeVar
 
 from astrbot.api import logger
 from astrbot.core.message.message_event_result import MessageChain
@@ -18,6 +22,63 @@ from astrbot.core.platform.platform import PlatformStatus
 
 from ..domain.session_key import SessionKey, is_group_umo
 from .astrbot_platform import resolve_platform_instance
+
+
+@contextmanager
+def proactive_event_context(event: Any = None) -> Iterator[None]:
+    """准备时屏蔽旧事件，运行时优先使用宿主的完整事件生命周期。"""
+    if event is not None:
+        try:
+            from astrbot.core.platform.astr_message_event import event_context
+        except ImportError:
+            pass
+        else:
+            with event_context(event):
+                yield
+            return
+
+    # 较早的宿主已有活动事件表和临时文件，但不一定提供隐式事件变量。
+    with ExitStack() as stack:
+        try:
+            from astrbot.core.platform.astr_message_event import current_message_event
+        except ImportError:
+            pass
+        else:
+            if event is not None and current_message_event.get() is event:
+                yield
+                return
+            token = current_message_event.set(event)
+            stack.callback(current_message_event.reset, token)
+
+        if event is not None:
+            try:
+                from astrbot.core.utils.active_event_registry import (
+                    active_event_registry,
+                )
+            except ImportError:
+                pass
+            else:
+                active_event_registry.register(event)
+                stack.callback(active_event_registry.unregister, event)
+            cleanup = getattr(event, "cleanup_temporary_local_files", None)
+            if callable(cleanup):
+                stack.callback(cleanup)
+        yield
+
+
+def background_context() -> Context:
+    """后台回调可能晚于本轮结束。只隔离当前事件，保留其余上下文。"""
+    with proactive_event_context():
+        return copy_context()
+
+
+_T = TypeVar("_T")
+
+
+def create_background_task(coro: Coroutine[Any, Any, _T]) -> asyncio.Task[_T]:
+    """创建不依赖前台事件的任务，兼容 Python 3.10 无 context 参数的版本。"""
+    return background_context().run(asyncio.create_task, coro)
+
 
 try:  # pragma: no cover - 取决于 AstrBot 版本
     from astrbot.core.platform.astr_message_event import AstrMessageEvent
