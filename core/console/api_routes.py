@@ -291,7 +291,7 @@ class ApiRoutes:
         async def list_prompts():
             return prompt_admin.build_list_payload()
 
-        # 整表保存模板。
+        # 整表保存模板（可同时提交频率配置组与当前配置组）。
         @app.put("/api/prompts")
         async def update_prompts(payload: dict[str, Any]):
             templates = payload.get("templates")
@@ -299,6 +299,20 @@ class ApiRoutes:
                 return JSONResponse({"error": "模板必须是数组"}, status_code=400)
 
             warnings = prompt_admin.save_templates(templates)
+            if "weight_profiles" in payload:
+                warnings.extend(
+                    prompt_admin.save_weight_profiles(
+                        payload.get("weight_profiles"),
+                        payload.get("active_weight_profile"),
+                    )
+                )
+            elif "active_weight_profile" in payload:
+                settings = prompt_admin._prompt_settings(create=True)
+                from ..domain.config_keys import ACTIVE_WEIGHT_PROFILE_KEY
+
+                settings[ACTIVE_WEIGHT_PROFILE_KEY] = str(
+                    payload.get("active_weight_profile") or ""
+                ).strip()
             failed = _persist_prompts("保存提示词")
             if failed is not None:
                 return failed
@@ -511,6 +525,12 @@ class ApiRoutes:
                     status_code=500,
                 )
 
+            # 配置变更可能开启/关闭独立主动消息：保存后立即按新配置重建或摘除计时器。
+            try:
+                await plugin.scheduler_service.setup_group_independent_timers()
+            except Exception as e:
+                logger.debug(f"[主动消息] 同步群聊独立计时器失败喵: {e}")
+
             await _broadcast_web_update("config")
             return {"ok": True}
 
@@ -668,6 +688,19 @@ class ApiRoutes:
         async def reset_session_config(umo: str):
             normalized = plugin.session_service.normalize_session_id(umo)
             saved = await plugin.session_override_manager.delete_override(normalized)
+            # 删除覆写会回到全局配置：独立计时器按恢复后的配置重建或摘除。
+            try:
+                session_config = plugin.config_service.get_session_config(normalized)
+                if session_config and session_config.get(ENABLED_KEY, False):
+                    await plugin.scheduler_service.reset_group_independent_timer(
+                        normalized
+                    )
+                else:
+                    await plugin.scheduler_service.cancel_group_independent_timer(
+                        normalized
+                    )
+            except Exception as e:
+                logger.debug(f"[主动消息] 恢复会话群聊独立计时器配置失败喵: {e}")
             # 删除覆写同样会改变生效人格，需与写入路径一致地失效缓存。
             invalidate = getattr(state, "invalidate_persona_cache", None)
             if callable(invalidate):
@@ -1104,6 +1137,39 @@ class ApiRoutes:
                 "scheduled": bool(result.get("scheduled")),
                 "message": "已结束计时器，下一次主动消息已进入任务管理页",
             }
+
+        # 群聊独立计时器：立即按独立链路发一轮，或重抽下一轮倒计时。
+        @app.post("/api/timers/{umo:path}/group-independent/trigger")
+        async def trigger_group_independent_timer(umo: str):
+            normalized = plugin.session_service.normalize_session_id(umo)
+            result = await plugin.scheduler_service.trigger_group_independent_now(
+                normalized
+            )
+            await _broadcast_web_update("timers")
+            if not result.get("ok"):
+                code = 409 if result.get("reason") == "in_progress" else 400
+                return JSONResponse(
+                    {"ok": False, "error": result.get("message", "触发失败")},
+                    status_code=code,
+                )
+            return {"ok": True, "message": result.get("message")}
+
+        @app.post("/api/timers/{umo:path}/group-independent/reschedule")
+        async def reschedule_group_independent_timer(umo: str):
+            normalized = plugin.session_service.normalize_session_id(umo)
+            result = await plugin.scheduler_service.reschedule_group_independent_timer(
+                normalized
+            )
+            await _broadcast_web_update("timers")
+            if not result.get("ok"):
+                code = 409 if result.get("reason") == "in_progress" else 400
+                error = (
+                    "会话未启用独立主动消息或正在立即触发中"
+                    if code == 409
+                    else "会话未启用或群聊独立主动消息未开启"
+                )
+                return JSONResponse({"ok": False, "error": error}, status_code=code)
+            return {"ok": True, "message": result.get("message")}
 
         # 按当前配置重新开始计时，不发送消息也不改动未回复计数。
         @app.post("/api/timers/{umo:path}/reset")
