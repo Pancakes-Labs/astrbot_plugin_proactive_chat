@@ -14,12 +14,20 @@ from typing import Any
 
 from astrbot.api import logger
 
+from ...utils.time_utils import defer_out_of_quiet_hours, is_quiet_time
 from ..domain.config_keys import (
     ENABLED_KEY,
     GROUP_SILENCE_SETTINGS_KEY,
     SESSION_DEFAULTS_KEY,
     SESSION_LIST_KEY,
     STARTUP_CHECK_SETTINGS_KEY,
+)
+from ..domain.domain_enums import TriggerSource
+from ..domain.group_independent import (
+    INDEPENDENT_INTERVAL_KEY,
+    INDEPENDENT_NEXT_TIME_KEY,
+    is_group_independent_enabled,
+    resolve_independent_interval_minutes,
 )
 from ..domain.schedule_band import (
     BAND_SILENCE,
@@ -30,7 +38,7 @@ from ..domain.schedule_band import (
     resolve_decision_delay_seconds,
     resolve_strategy,
 )
-from ..domain.session_key import is_friend_type
+from ..domain.session_key import is_friend_type, is_group_type
 from ..domain.unanswered_counter import (
     REASON_MISSING_WITH_HISTORY,
     UNANSWERED_COUNT_KEY,
@@ -456,11 +464,15 @@ class SchedulerService:
         *,
         scheduled_at: float | None = None,
         resample_preset: bool = True,
+        trigger: TriggerSource = TriggerSource.SCHEDULE,
+        profile: str | None = None,
     ) -> None:
         """规范化 session_id，清理同目标历史任务，预选模板并注册定时 job。
 
         resample_preset=False 用于决策覆盖排期等同一轮次只改时间的场景：
         此时沿用已有预选，避免为同一轮重复抽取一次模板。
+        trigger 会随 job 一起传给 check_and_chat，供 PROMPT 阶段区分触发来源；
+        profile 非空时优先作为本轮预选的频率配置组。
         """
         plugin = self.plugin
         normalized = plugin.session_service.normalize_session_id(run_session_id)
@@ -471,9 +483,27 @@ class SchedulerService:
                 scheduled_at = session_info.get("last_scheduled_at")
         if resample_preset:
             try:
-                plugin.prompt_preset_service.pick_for_session(
-                    normalized, scheduled_at=scheduled_at
-                )
+                preset_service = plugin.prompt_preset_service
+                if profile:
+                    preset_service.pick_for_session(
+                        normalized,
+                        scheduled_at=scheduled_at,
+                        profile=profile,
+                    )
+                else:
+                    preset_service.pick_for_session(
+                        normalized, scheduled_at=scheduled_at
+                    )
+            except TypeError:
+                # 兼容旧版预选服务没有 profile 参数的情况。
+                try:
+                    plugin.prompt_preset_service.pick_for_session(
+                        normalized, scheduled_at=scheduled_at
+                    )
+                except Exception as e:  # noqa: BLE001
+                    logger.warning(
+                        f"[主动消息] 预选提示词模板失败，生成时将现场抽取喵: {e}"
+                    )
             except Exception as e:  # noqa: BLE001 - 预选失败不应阻断排期
                 logger.warning(
                     f"[主动消息] 预选提示词模板失败，生成时将现场抽取喵: {e}"
@@ -483,7 +513,7 @@ class SchedulerService:
             plugin.check_and_chat,
             "date",
             run_date=run_date,
-            args=[normalized],
+            args=[normalized, trigger],
             id=normalized,
             replace_existing=True,
             misfire_grace_time=60,
@@ -953,6 +983,358 @@ class SchedulerService:
             logger.error(f"[主动消息] 设置沉默倒计时失败喵: {e}")
 
     # ------------------------------------------------------------------
+    # 群聊独立主动消息计时器（不受群聊活跃影响）
+    # ------------------------------------------------------------------
+    def _cancel_group_independent_timer(self, session_id: str) -> None:
+        """取消并移除指定群聊的独立计时器，同时使旧回调失效。"""
+        plugin = self.plugin
+        timer = plugin.group_independent_timers.pop(session_id, None)
+        self._next_timer_generation(f"independent:{session_id}")
+        if timer is None:
+            return
+        try:
+            timer.cancel()
+        except Exception as e:
+            logger.warning(f"[主动消息] 取消群聊独立计时器时出错喵: {e}")
+
+    async def cancel_group_independent_timer(self, session_id: str) -> bool:
+        """对外取消指定群聊的独立计时器，返回是否确有计时器被移除。"""
+        normalized = self.plugin.session_service.normalize_session_id(session_id)
+        existed = normalized in self.plugin.group_independent_timers
+        self._cancel_group_independent_timer(normalized)
+        payload = self.plugin.session_data.get(normalized)
+        changed = False
+        if isinstance(payload, dict):
+            changed = INDEPENDENT_NEXT_TIME_KEY in payload or (
+                INDEPENDENT_INTERVAL_KEY in payload
+            )
+            payload.pop(INDEPENDENT_NEXT_TIME_KEY, None)
+            payload.pop(INDEPENDENT_INTERVAL_KEY, None)
+        if changed:
+            try:
+                async with self.plugin.data_lock:
+                    await self.plugin.storage_service.save_data()
+            except Exception as e:  # noqa: BLE001 - 取消本身已成功，落盘失败只记日志
+                logger.debug(f"[主动消息] 保存独立计时器取消状态失败喵: {e}")
+        return existed
+
+    @staticmethod
+    def compute_independent_interval_seconds(session_config: dict) -> int:
+        """按配置区间随机取一个独立计时器的倒计时秒数。"""
+        low, high = resolve_independent_interval_minutes(session_config)
+        return random.randint(low * 60, high * 60)
+
+    async def reset_group_independent_timer(
+        self, session_id: str, *, delay_seconds: int | None = None
+    ) -> bool:
+        """重置群聊独立主动消息的倒计时；不满足条件时只取消旧计时器。
+
+        delay_seconds 用于免打扰顺延或启动恢复：指定时按该值重新计时，
+        不给时按配置区间随机取样。
+        """
+        plugin = self.plugin
+        normalized = plugin.session_service.normalize_session_id(session_id)
+        self._cancel_group_independent_timer(normalized)
+        if getattr(plugin, "_terminating", False):
+            return False
+        session_config = plugin.config_service.get_session_config(normalized)
+        if not session_config or not session_config.get(ENABLED_KEY, False):
+            return False
+        parsed = plugin.session_service.parse_session_id(normalized)
+        if not parsed or not is_group_type(parsed[1]):
+            return False
+        if not is_group_independent_enabled(session_config):
+            return False
+
+        interval = (
+            max(int(delay_seconds), 1)
+            if delay_seconds is not None
+            else self.compute_independent_interval_seconds(session_config)
+        )
+        generation = self._next_timer_generation(f"independent:{normalized}")
+
+        def _independent_callback(captured=normalized, token=generation):
+            if self._current_timer_generation(f"independent:{captured}") != token:
+                return
+            plugin._track_task(
+                asyncio.create_task(
+                    self.handle_group_independent_callback(
+                        captured, timer_generation=token
+                    )
+                )
+            )
+
+        try:
+            loop = asyncio.get_running_loop()
+            plugin.group_independent_timers[normalized] = loop.call_later(
+                interval, _independent_callback
+            )
+        except RuntimeError:
+            return False
+        except Exception as e:
+            logger.error(f"[主动消息] 设置群聊独立计时器失败喵: {e}")
+            return False
+
+        payload = plugin.session_data.setdefault(normalized, {})
+        if isinstance(payload, dict):
+            payload[INDEPENDENT_NEXT_TIME_KEY] = time.time() + interval
+            payload[INDEPENDENT_INTERVAL_KEY] = int(interval)
+            # 立即落盘目标时刻：避免进程非正常退出后重启重新随机一个 12~36h 的倒计时。
+            try:
+                async with plugin.data_lock:
+                    await plugin.storage_service.save_data()
+            except Exception as e:  # noqa: BLE001 - 落盘失败不影响内存计时器运行
+                logger.debug(f"[主动消息] 保存独立计时器目标时刻失败喵: {e}")
+        logger.info(
+            f"[主动消息] 已为 {plugin.session_service.get_session_log_str(normalized, session_config)} "
+            f"设置群聊独立计时器，将在约 {max(interval // 60, 1)} 分钟后触发喵。"
+        )
+        return True
+
+    async def setup_group_independent_timers(self) -> None:
+        """启动期恢复群聊独立主动消息计时器，并清理已失效的计时器。"""
+        plugin = self.plugin
+        defaults = plugin.config.get(SESSION_DEFAULTS_KEY, {})
+        if not isinstance(defaults, dict):
+            return
+        current_time = time.time()
+        armed = 0
+        configured: set[str] = set()
+        for raw_session in defaults.get(SESSION_LIST_KEY, []) or []:
+            if not isinstance(raw_session, str) or not raw_session:
+                continue
+            normalized = plugin.session_service.normalize_session_id(raw_session)
+            configured.add(normalized)
+            if normalized in plugin.group_independent_timers:
+                continue
+            session_config = plugin.config_service.get_session_config(normalized)
+            if not session_config or not session_config.get(ENABLED_KEY, False):
+                continue
+            if not is_group_independent_enabled(session_config):
+                continue
+            payload = plugin.session_data.get(normalized) or {}
+            deadline = payload.get(INDEPENDENT_NEXT_TIME_KEY)
+            delay = None
+            if isinstance(deadline, (int, float)) and deadline > current_time:
+                delay = int(deadline - current_time)
+            if await self.reset_group_independent_timer(
+                normalized, delay_seconds=delay
+            ):
+                armed += 1
+        # 已从列表移除或关闭的群聊：清掉残留计时器，避免幽灵倒计时。
+        for session_id in list(plugin.group_independent_timers.keys()):
+            if session_id not in configured:
+                self._cancel_group_independent_timer(session_id)
+                logger.info(
+                    f"[主动消息] 已清理 {plugin.session_service.get_session_log_str(session_id)} 的失效群聊独立计时器喵。"
+                )
+        if armed:
+            logger.info(f"[主动消息] 已恢复 {armed} 个群聊独立主动消息计时器喵。")
+
+    async def handle_group_independent_callback(
+        self, session_id: str, timer_generation: int = 0
+    ) -> None:
+        """群聊独立计时器自然到点回调。"""
+        plugin = self.plugin
+        session_id = plugin.session_service.normalize_session_id(session_id)
+        async with plugin.data_lock:
+            if timer_generation and (
+                self._current_timer_generation(f"independent:{session_id}")
+                != timer_generation
+            ):
+                return
+            if session_id not in plugin.group_independent_timers:
+                return
+            # 这里只摘除登记，句柄本身已到期触发，无需 cancel。
+            plugin.group_independent_timers.pop(session_id, None)
+
+        result = await self._run_group_independent_cycle(session_id)
+        if result.get("status") == "deferred":
+            await self.reset_group_independent_timer(
+                session_id, delay_seconds=int(result.get("delay_seconds") or 0) or None
+            )
+            await self._notify_web_console("group_independent_deferred")
+        else:
+            # 无论成功发送还是被静默/未回复上限拦截，自然到点后都重排下一轮独立倒计时。
+            await self.reset_group_independent_timer(session_id)
+            await self._notify_web_console("group_independent_finished")
+
+    async def trigger_group_independent_now(self, session_id: str) -> dict[str, Any]:
+        """手动立即触发一次独立主动消息（走独立模板组与成功重置语义），随后重排倒计时。"""
+        plugin = self.plugin
+        session_id = plugin.session_service.normalize_session_id(session_id)
+        async with self._session_timer_lock(session_id):
+            if session_id in plugin.manual_trigger_sessions:
+                return {"ok": False, "reason": "in_progress"}
+            async with plugin.data_lock:
+                self._cancel_group_independent_timer(session_id)
+                payload = plugin.session_data.get(session_id)
+                if isinstance(payload, dict):
+                    payload.pop(INDEPENDENT_NEXT_TIME_KEY, None)
+                    payload.pop(INDEPENDENT_INTERVAL_KEY, None)
+
+            result = await self._run_group_independent_cycle(
+                session_id, ignore_quiet_hours=True
+            )
+            await self.reset_group_independent_timer(session_id)
+            await self._notify_web_console("group_independent_finished")
+
+        status = str(result.get("status") or "")
+        if status == "sent":
+            return {
+                "ok": True,
+                "status": status,
+                "message": "已发送本轮独立主动消息，并重新安排下一轮倒计时",
+            }
+        if status in {"muted", "max_unanswered", "untrusted_count"}:
+            return {
+                "ok": False,
+                "reason": status,
+                "message": "未回复次数已达上限"
+                if status != "muted"
+                else "会话当前处于静默态",
+            }
+        reason_text = str(result.get("reason") or "") or "生成或投递未完成"
+        return {
+            "ok": False,
+            "status": status or "failed",
+            "reason": reason_text,
+            "message": f"本轮独立主动消息未能发出（{reason_text}），已重排下一轮倒计时",
+        }
+
+    async def reschedule_group_independent_timer(
+        self, session_id: str
+    ) -> dict[str, Any]:
+        """重新随机抽取独立计时器的下一轮倒计时（不发送消息、不改动未回复计数）。"""
+        session_id = self.plugin.session_service.normalize_session_id(session_id)
+        async with self._session_timer_lock(session_id):
+            if session_id in self.plugin.manual_trigger_sessions:
+                return {"ok": False, "reason": "in_progress"}
+            created = await self.reset_group_independent_timer(session_id)
+        if not created:
+            return {"ok": False, "reason": "disabled"}
+        await self._notify_web_console("group_independent_rescheduled")
+        return {"ok": True, "message": "已重新抽取并安排下一轮独立主动消息倒计时"}
+
+    async def _run_group_independent_cycle(
+        self, session_id: str, *, ignore_quiet_hours: bool = False
+    ) -> dict[str, Any]:
+        """执行一次独立主动消息生命周期：条件检查 -> 触发 -> 成功后重置计数与基础沉默计时。"""
+        plugin = self.plugin
+        if getattr(plugin, "_terminating", False):
+            return {"status": "aborted", "reason": "plugin_terminating"}
+
+        current_config = plugin.config_service.get_session_config(session_id)
+        if (
+            not current_config
+            or not current_config.get(ENABLED_KEY, False)
+            or not is_group_independent_enabled(current_config)
+        ):
+            return {"status": "disabled", "reason": "disabled"}
+
+        muted = False
+        blocked_reason = ""
+        in_quiet_hours = False
+        async with plugin.data_lock:
+            session_payload = plugin.session_data.setdefault(session_id, {})
+            muted = self.is_muted(session_payload)
+            schedule_conf = current_config.get("schedule_settings", {}) or {}
+            max_unanswered = schedule_conf.get("max_unanswered_times", 3)
+            state = resolve_unanswered_state(session_payload)
+            if (
+                state.reason == REASON_MISSING_WITH_HISTORY
+                and is_unanswered_limit_enabled(max_unanswered)
+            ):
+                blocked_reason = "untrusted_count"
+            elif reaches_max_unanswered(state, max_unanswered):
+                blocked_reason = "max_unanswered"
+            in_quiet_hours = bool(
+                not ignore_quiet_hours
+                and schedule_conf.get("quiet_hours_enabled", True)
+                and is_quiet_time(
+                    str(schedule_conf.get("quiet_hours", "1-7")), plugin.timezone
+                )
+            )
+            session_payload.pop(INDEPENDENT_NEXT_TIME_KEY, None)
+            session_payload.pop(INDEPENDENT_INTERVAL_KEY, None)
+            try:
+                await plugin.storage_service.save_data()
+            except Exception as e:  # noqa: BLE001
+                logger.debug(f"[主动消息] 保存独立计时器结束字段失败喵: {e}")
+
+        session_log = plugin.session_service.get_session_log_str(
+            session_id, current_config
+        )
+        if muted:
+            logger.info(
+                f"[主动消息] {session_log} 的独立主动消息未触发：会话处于静默态喵。"
+            )
+            return {"status": "muted"}
+        if blocked_reason:
+            logger.info(
+                f"[主动消息] {session_log} 的独立主动消息未触发：未回复上限条件未满足（{blocked_reason}）喵。"
+            )
+            return {"status": blocked_reason}
+        if in_quiet_hours:
+            schedule_conf = current_config.get("schedule_settings", {}) or {}
+            deferred_time = defer_out_of_quiet_hours(
+                str(schedule_conf.get("quiet_hours", "1-7")),
+                time.time(),
+                plugin.timezone,
+                delay_range=(60, 300),
+            )
+            delay = max(int(deferred_time - time.time()), 60)
+            logger.info(
+                f"[主动消息] {session_log} 的独立主动消息命中免打扰时段，已顺延约 {max(delay // 60, 1)} 分钟喵。"
+            )
+            return {"status": "deferred", "delay_seconds": delay}
+
+        await self._cancel_pending_job_for_independent(session_id)
+        logger.info(f"[主动消息] {session_log} 开始触发独立主动消息喵。")
+        ctx = await plugin.check_and_chat(session_id, TriggerSource.GROUP_INDEPENDENT)
+        delivered = bool(
+            ctx
+            and getattr(ctx, "delivery", None)
+            and getattr(ctx.delivery, "sent", False)
+        )
+
+        if delivered:
+            async with plugin.data_lock:
+                session_payload = plugin.session_data.setdefault(session_id, {})
+                session_payload[UNANSWERED_COUNT_KEY] = 0
+                session_payload.pop(UNTRUSTED_MARK_KEY, None)
+                await plugin.storage_service.save_data()
+            await self.reset_group_silence_timer(session_id, fresh_start=True)
+            logger.info(
+                f"[主动消息] {session_log} 的独立主动消息已成功送达，已统一重置未回复计数与基础沉默计时喵。"
+            )
+            return {"status": "sent"}
+
+        reason_text = getattr(ctx, "abort_reason", "") or "unknown"
+        logger.info(
+            f"[主动消息] {session_log} 的本轮独立主动消息未送达或被拦截（原因: {reason_text}），"
+            "保留当前未回复计数与基础沉默计时喵。"
+        )
+        return {"status": "failed", "reason": reason_text}
+
+    async def _cancel_pending_job_for_independent(self, session_id: str) -> None:
+        """取消该会话尚未触发的 APScheduler 延迟任务并清理排期残留，不触碰未回复计数。"""
+        plugin = self.plugin
+        try:
+            scheduler = getattr(plugin, "scheduler", None)
+            if scheduler is not None and scheduler.get_job(session_id) is not None:
+                scheduler.remove_job(session_id)
+                logger.info(
+                    f"[主动消息] 独立主动消息触发，已取消 {plugin.session_service.get_session_log_str(session_id)} 原有的待执行延迟任务喵。"
+                )
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[主动消息] 取消已有延迟任务时出错喵: {e}")
+        async with plugin.data_lock:
+            if self.clear_session_schedule_state(session_id, keep_mute=True):
+                await plugin.storage_service.save_data()
+        await self._notify_web_console("jobs_updated")
+
+    # ------------------------------------------------------------------
     # Web 管理端：在线结束 / 重置计时器
     # ------------------------------------------------------------------
     def _session_timer_lock(self, session_id: str) -> asyncio.Lock:
@@ -973,15 +1355,17 @@ class SchedulerService:
         """
         plugin = self.plugin
         normalized_session_id = plugin.session_service.normalize_session_id(session_id)
-        # timer_kind 为空时两类都尝试，避免前端漏传导致点了没反应。
-        kinds = (
-            [timer_kind]
-            if timer_kind in {"group_silence", "auto_trigger"}
-            else ["group_silence", "auto_trigger"]
-        )
+        # timer_kind 未指定时只兜底普通前置计时器（群沉默/启动静默），绝不连带结束独立计时器。
+        ordinary_timer_kinds = ("group_silence", "auto_trigger")
+        if timer_kind in ordinary_timer_kinds:
+            kinds = [timer_kind]
+        elif timer_kind == "group_independent":
+            kinds = ["group_independent"]
+        else:
+            kinds = list(ordinary_timer_kinds)
 
         async with self._session_timer_lock(normalized_session_id):
-            # 先确认确有计时器可结束，避免“没东西可结束”却排了新任务。
+            # 先确认确有目标计时器可结束，避免“没东西可结束”却排了新任务。
             has_group_timer = any(
                 key in plugin.group_timers
                 for key in (session_id, normalized_session_id)
@@ -989,8 +1373,13 @@ class SchedulerService:
             has_auto_timer = bool(
                 self.iter_related_auto_trigger_keys(normalized_session_id)
             )
-            finished = ("group_silence" in kinds and has_group_timer) or (
-                "auto_trigger" in kinds and has_auto_timer
+            has_independent_timer = (
+                normalized_session_id in plugin.group_independent_timers
+            )
+            finished = (
+                ("group_silence" in kinds and has_group_timer)
+                or ("auto_trigger" in kinds and has_auto_timer)
+                or ("group_independent" in kinds and has_independent_timer)
             )
             if not finished:
                 return {"ok": False, "reason": "not_running"}
@@ -1101,22 +1490,31 @@ class SchedulerService:
                     await _rollback_failed_schedule()
                     return {"ok": False, "reason": "reschedule_failed"}
 
-            # 只结束其中之一也必须摘掉另一类计时器：
-            # 残留的兄弟计时器到点后会再排一次任务，把刚登记的时间覆盖掉。
-            # 代次递增确保它的回调不会继续生效。
-            for timer_key in (session_id, normalized_session_id):
-                timer = plugin.group_timers.pop(timer_key, None)
-                if timer is None:
-                    continue
-                self._next_timer_generation(f"silence:{timer_key}")
-                try:
-                    timer.cancel()
-                except Exception as e:
-                    logger.warning(f"[主动消息] 取消沉默计时器时出错喵: {e}")
+            # 普通前置计时器（群沉默 / 启动静默）同族互斥：排好 APScheduler 延迟任务后清掉同族兄弟，
+            # 但绝不触碰独立计时器——独立计时器有自己独立的生命周期。
+            if any(kind in kinds for kind in ordinary_timer_kinds):
+                for timer_key in (session_id, normalized_session_id):
+                    timer = plugin.group_timers.pop(timer_key, None)
+                    if timer is None:
+                        continue
+                    self._next_timer_generation(f"silence:{timer_key}")
+                    try:
+                        timer.cancel()
+                    except Exception as e:
+                        logger.warning(f"[主动消息] 取消沉默计时器时出错喵: {e}")
 
-            if has_auto_timer:
-                await self.cancel_auto_trigger(normalized_session_id)
-                self._next_timer_generation(f"auto:{normalized_session_id}")
+                if has_auto_timer:
+                    await self.cancel_auto_trigger(normalized_session_id)
+                    self._next_timer_generation(f"auto:{normalized_session_id}")
+
+            if "group_independent" in kinds and has_independent_timer:
+                self._cancel_group_independent_timer(normalized_session_id)
+                async with plugin.data_lock:
+                    payload = plugin.session_data.get(normalized_session_id)
+                    if isinstance(payload, dict):
+                        payload.pop(INDEPENDENT_NEXT_TIME_KEY, None)
+                        payload.pop(INDEPENDENT_INTERVAL_KEY, None)
+                        await plugin.storage_service.save_data()
 
             if can_reschedule:
                 logger.info(
@@ -1142,16 +1540,14 @@ class SchedulerService:
         if not session_config or not session_config.get(ENABLED_KEY, False):
             return {"ok": False, "reason": "disabled"}
 
-        kinds = (
-            [timer_kind]
-            if timer_kind in {"group_silence", "auto_trigger"}
-            else ["group_silence", "auto_trigger"]
-        )
+        timer_kinds = {"group_silence", "auto_trigger", "group_independent"}
+        kinds = [timer_kind] if timer_kind in timer_kinds else list(timer_kinds)
 
         async with self._session_timer_lock(normalized_session_id):
             reset_done = False
             # 未显式指定类型时，只重置真实存在的那一类，凭空造计时器会多出卡片。
             auto_result = ""
+            independent_result = ""
 
             if "group_silence" in kinds:
                 has_group_timer = (
@@ -1218,6 +1614,25 @@ class SchedulerService:
                             if auto_result == "created":
                                 reset_done = True
 
+            if "group_independent" in kinds:
+                enabled_independent = is_group_independent_enabled(session_config)
+                had_independent_timer = (
+                    normalized_session_id in plugin.group_independent_timers
+                )
+                if had_independent_timer or (
+                    timer_kind == "group_independent" and enabled_independent
+                ):
+                    if not enabled_independent:
+                        independent_result = "disabled"
+                    else:
+                        created = await self.reset_group_independent_timer(
+                            normalized_session_id
+                        )
+                        if created:
+                            reset_done = True
+                        else:
+                            independent_result = "disabled"
+
             if not reset_done:
                 if auto_result == "max_unanswered":
                     return {"ok": False, "reason": "max_unanswered"}
@@ -1225,6 +1640,8 @@ class SchedulerService:
                     return {"ok": False, "reason": "untrusted_count"}
                 if auto_result == "existing":
                     return {"ok": False, "reason": "already_scheduled"}
+                if independent_result == "disabled" or auto_result == "disabled":
+                    return {"ok": False, "reason": "disabled"}
                 return {"ok": False, "reason": "no_timer_config"}
 
             # 确认替代计时器建立成功后再解除静默，避免失败却把静默悄悄清掉。

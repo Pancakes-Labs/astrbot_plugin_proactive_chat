@@ -34,6 +34,7 @@ from .core.services.prompt_preset_service import PromptPresetService
 from .core.services.scheduler_service import SchedulerService
 from .core.services.sender_service import SenderService
 from .core.services.session_service import SessionService
+from .core.services.smart_template_service import SmartTemplateService
 from .core.services.storage_service import StorageService
 from .core.services.tool_loop_service import ToolLoopService
 from .core.store.override_store import OverrideStore
@@ -80,6 +81,8 @@ class ProactiveChatPlugin(star.Star):
         self.band_decision_service = BandDecisionService(self)
         # 提示词预选：排期时抽好模板，生成时按 id 复用，与调度解耦。
         self.prompt_preset_service = PromptPresetService(self)
+        # 智能模板抽取：生成时调用 decisions 场景模型挑选模板（默认关闭）。
+        self.smart_template_service = SmartTemplateService(self)
         self.context_service = ContextService(self)
         self.llm_service = LlmService(self)
         # 链式工具调用：编排工具循环并收敛产出，框架细节封在适配层。
@@ -133,6 +136,8 @@ class ProactiveChatPlugin(star.Star):
         # 群沉默的计时起点：仅由「重新计时」写入，不改动真实消息时间。
         self.silence_baselines: dict[str, float] = {}
         self.auto_trigger_timers: dict[str, asyncio.TimerHandle] = {}
+        # 群聊独立主动消息计时器：与 group_timers 完全隔离，互相取消不干扰。
+        self.group_independent_timers: dict[str, asyncio.TimerHandle] = {}
         # 与生命周期解耦的后台任务（如插件重载），terminate 时不可取消。
         self._detached_tasks: set[asyncio.Task[None]] = set()
         self.plugin_start_time = time.time()
@@ -363,6 +368,6 @@ class ProactiveChatPlugin(star.Star):
     # ==================================================================
     async def check_and_chat(
         self, session_id: str, trigger: TriggerSource = TriggerSource.SCHEDULE
-    ) -> None:
-        """保留真实触发来源，完成一次完整的主动消息流程。"""
-        await self.orchestrator.run(session_id, trigger)
+    ):
+        """保留真实触发来源，完成一次完整的主动消息流程；返回本轮上下文。"""
+        return await self.orchestrator.run(session_id, trigger)

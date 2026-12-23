@@ -81,6 +81,23 @@ class ConfigService:
                             "[主动消息] 群聊沉默判定时长为 0，群聊主动消息不可用喵。"
                         )
 
+                independent = defaults.get(ck.GROUP_INDEPENDENT_SETTINGS_KEY, {})
+                if isinstance(independent, dict) and independent.get("enabled"):
+                    min_interval = int(
+                        independent.get("min_interval_minutes", 720) or 720
+                    )
+                    max_interval = int(
+                        independent.get("max_interval_minutes", 2160) or 2160
+                    )
+                    if min_interval <= 0 or max_interval <= 0:
+                        logger.warning(
+                            "[主动消息] 群聊独立主动消息的间隔配置无效，将使用默认值 720-2160 分钟喵。"
+                        )
+                    elif min_interval > max_interval:
+                        logger.warning(
+                            "[主动消息] 群聊独立主动消息的最短间隔大于最长间隔，将按最短间隔处理喵。"
+                        )
+
             self._validate_model_settings(defaults)
 
             logger.info("[主动消息] 配置验证完成喵。")
