@@ -36,6 +36,7 @@
     function dedupeTimerCards(cards) {
         const priorityMap = {
             group_silence: 3,
+            group_independent: 4,
             auto_trigger: 2,
         };
         const merged = new Map();
@@ -109,9 +110,18 @@
 
 
     // 计时窗口的来源配置：字段名严格对齐配置页，数值直接复用窗口秒数。
-    function resolveTriggerSpec(isGroupSilence, windowSeconds) {
+    // timerKind 区分三类计时器：group_silence / group_independent / auto_trigger。
+    function resolveTriggerSpec(timerKindOrIsGroup, windowSeconds) {
+        const kind = typeof timerKindOrIsGroup === 'string'
+            ? timerKindOrIsGroup
+            : (timerKindOrIsGroup ? 'group_silence' : 'auto_trigger');
+        const labels = {
+            group_silence: '群聊沉默判定时长',
+            group_independent: '独立主动消息随机区间',
+            auto_trigger: '启动后静默检测窗口',
+        };
         return {
-            configLabel: isGroupSilence ? '群聊沉默判定时长' : '启动后静默检测窗口',
+            configLabel: labels[kind] || labels.auto_trigger,
             configValue: windowSeconds > 0
                 ? window.formatDuration(windowSeconds, { compact: true, maxUnits: 3 })
                 : '未配置',
@@ -166,22 +176,29 @@
 
         const isGroupSession = timer.session_category === 'group';
         const isGroupSilence = timer.timer_kind === 'group_silence';
+        const isGroupIndependent = timer.timer_kind === 'group_independent';
         const categoryLabel = isGroupSession ? '群会话' : '私聊会话';
-        const sectionKey = isGroupSilence ? 'group_silence' : 'auto_trigger';
-        const sectionTitle = isGroupSilence ? '群聊沉默判定' : '启动后静默检测';
-        const accentClass = isGroupSilence
-            ? 'accent-group-silence'
-            : (isGroupSession ? 'accent-auto-group' : 'accent-auto-friend');
-        const kindBadgeLabel = isGroupSilence
-            ? '沉默重置型'
-            : '启动后检测';
+        const sectionKey = isGroupIndependent
+            ? 'group_independent'
+            : (isGroupSilence ? 'group_silence' : 'auto_trigger');
+        const sectionTitle = isGroupIndependent
+            ? '群聊独立主动消息'
+            : (isGroupSilence ? '群聊沉默判定' : '启动后静默检测');
+        const accentClass = isGroupIndependent
+            ? 'accent-group-independent'
+            : (isGroupSilence
+                ? 'accent-group-silence'
+                : (isGroupSession ? 'accent-auto-group' : 'accent-auto-friend'));
+        const kindBadgeLabel = isGroupIndependent
+            ? '独立计时型'
+            : (isGroupSilence ? '沉默重置型' : '启动后检测');
 
         const session = window.SessionDomain.resolveSessionDisplay({
             session: timer.session_id,
             session_name: timer.session_display_name || timer.session_name,
         });
 
-        const triggerSpec = resolveTriggerSpec(isGroupSilence, windowSeconds);
+        const triggerSpec = resolveTriggerSpec(timer.timer_kind, windowSeconds);
         const unansweredSpec = resolveUnansweredSpec(timer);
         const personaDisplay = window.resolvePersonaDisplay(timer.persona);
 
@@ -211,8 +228,11 @@
                 ? splitDurationTokens(remainingSeconds, 3)
                 : [],
             heroLabel: hasLiveRemaining && remainingSeconds > 0
-                ? '距离创建待执行的主动消息任务还有'
+                ? (isGroupIndependent
+                    ? '距离下一次独立主动消息触发还有'
+                    : '距离创建待执行的主动消息任务还有')
                 : '当前计时状态',
+            targetFootLabel: isGroupIndependent ? '预计触发时间：' : '预计创建时间：',
             progressLabel: `已等待 ${progressPercent}%`,
             elapsedSeconds: elapsedSeconds,
             elapsedText: window.formatDuration(elapsedSeconds, { compact: true, maxUnits: 3 }),

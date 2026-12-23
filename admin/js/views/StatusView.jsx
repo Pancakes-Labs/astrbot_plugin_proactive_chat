@@ -66,7 +66,7 @@ function StatusTimerCard({ timer, displayTimezone, nowMs, snapshotAtMs, snapshot
                 foot={(
                     <React.Fragment>
                         <UI.TimerCardFootItem
-                            label="预计创建时间："
+                            label={meta.targetFootLabel || '预计创建时间：'}
                             value={meta.targetClockText}
                             title={`目标时间 ${meta.targetText}`}
                         />
@@ -273,20 +273,29 @@ function StatusView({ onRefresh }) {
     const sessionsCount = Number(status.sessions_count !== undefined ? status.sessions_count : 0);
     const autoTriggerTimers = Number(status.auto_trigger_timers !== undefined ? status.auto_trigger_timers : 0);
     const groupTimers = Number(status.group_timers !== undefined ? status.group_timers : 0);
+    const groupIndependentTimers = Number(status.group_independent_timers !== undefined ? status.group_independent_timers : 0);
     const schedulerRunning = Boolean(status.scheduler_running);
     const pluginRunning = Boolean(status.running);
-    // 合并并去重所有会话计时器，保证一个会话最多出现一张最关键卡片。
-    // 依赖状态对象上的原始数组字段，缺失时也不会因空数组字面量导致每次重算。
+    // 独立的群聊主动消息属于另一条语义链路，不参与沉默计时卡片去重。
     const timerCards = React.useMemo(
         () => window.ProgressDomain.dedupeTimerCards([
             ...(Array.isArray(status.group_timer_cards) ? status.group_timer_cards : []),
             ...(Array.isArray(status.auto_trigger_cards) ? status.auto_trigger_cards : []),
-        ]),
-        [status.group_timer_cards, status.auto_trigger_cards]
+        ]).concat(
+            Array.isArray(status.group_independent_cards) ? status.group_independent_cards : []
+        ),
+        [status.group_timer_cards, status.auto_trigger_cards, status.group_independent_cards]
     );
 
     const timerSections = React.useMemo(
         () => [
+            {
+                key: 'group_independent',
+                title: '群聊独立主动消息',
+                description: '群聊独立计时器不受群聊活跃影响，按独立的随机间隔倒计时，到点后统一重置未回复计数与群聊沉默计时。',
+                emptyText: '当前没有正在进行的群聊独立主动消息计时器。',
+                cards: timerCards.filter((timer) => timer.timer_kind === 'group_independent'),
+            },
             {
                 key: 'group_silence',
                 title: '群聊沉默判定',
@@ -542,6 +551,44 @@ function StatusView({ onRefresh }) {
         }
     };
 
+    // 独立计时器：立即触发本轮插话（触发后自动重排下一轮倒计时）。
+    const handleTriggerGroupIndependent = async (timer) => {
+        const key = `${timer.timer_kind}-${timer.session_id}`;
+        timerFeedback.setFeedback(key, { status: 'pending', text: '正在生成并发送本轮独立主动消息…' });
+        try {
+            const result = await api.triggerGroupIndependent(timer.session_id);
+            const text = (result && result.message) || '已完成本轮独立主动消息';
+            timerFeedback.setFeedback(key, { status: 'success', text });
+            if (window.Toast) {
+                window.Toast.success(text, {
+                    title: timer.session_display_name || timer.session_id,
+                    key: `timer-indep-trigger-${timer.session_id}`,
+                });
+            }
+            await onRefresh();
+        } catch (e) {
+            const message = e && e.message ? e.message : '立即触发失败，请稍后重试';
+            timerFeedback.setFeedback(key, { status: 'error', text: message });
+            if (window.Toast) window.Toast.error(message, { title: '立即触发失败' });
+        }
+    };
+
+    // 独立计时器：重新随机抽取下一轮独立倒计时，不发送消息也不改动未回复计数。
+    const handleRescheduleGroupIndependent = async (timer) => {
+        const key = `${timer.timer_kind}-${timer.session_id}`;
+        timerFeedback.setFeedback(key, { status: 'pending', text: '正在重新抽取下一轮倒计时…' });
+        try {
+            const result = await api.rescheduleGroupIndependent(timer.session_id);
+            const text = (result && result.message) || '已重新安排下一轮倒计时';
+            timerFeedback.setFeedback(key, { status: 'success', text });
+            await onRefresh();
+        } catch (e) {
+            const message = e && e.message ? e.message : '重新调度失败，请稍后重试';
+            timerFeedback.setFeedback(key, { status: 'error', text: message });
+            if (window.Toast) window.Toast.error(message, { title: '重新调度失败' });
+        }
+    };
+
     const refreshButtonLabel = manualRefreshState.phase === 'loading'
         ? '正在刷新控制台数据...'
         : manualRefreshState.phase === 'success'
@@ -605,6 +652,7 @@ function StatusView({ onRefresh }) {
                             <StatusMetricRow label="会话数据量" value={`${sessionsCount} 个`} />
                             <StatusMetricRow label="启动检测计时器" value={`${autoTriggerTimers} 个`} />
                             <StatusMetricRow label="群聊沉默计时器" value={`${groupTimers} 个`} />
+                            <StatusMetricRow label="群聊独立计时器" value={`${groupIndependentTimers} 个`} />
                         </div>
                     </div>
                 </div>
@@ -692,7 +740,7 @@ function StatusView({ onRefresh }) {
                                     {`会话计时器可视化 (当前共 ${timerCards.length} 个计时器)`}
                                 </Typography>
                                 <Typography variant="body2" className="tasks-header-subtitle">
-                                    实时展示「启动后静默检测」与「群聊沉默判定」的倒计时、进度和会话状态。此处卡片的倒计时结束后会进入任务管理页面
+                                    实时展示「群聊独立主动消息」「启动后静默检测」与「群聊沉默判定」的倒计时、进度和会话状态。此处卡片的倒计时结束后会进入任务管理页面
                                 </Typography>
                             </div>
                             <div className="status-timers-summary-pills" aria-hidden="true">
@@ -761,28 +809,53 @@ function StatusView({ onRefresh }) {
                                                                             },
                                                                         ]}
                                                                         buttons={(
-                                                                            <React.Fragment>
-                                                                                <Button
-                                                                                    variant="outlined"
-                                                                                    size="small"
-                                                                                    fullWidth
-                                                                                    disabled={isBusy}
-                                                                                    onClick={() => handleFinishTimer(timer)}
-                                                                                    sx={{ borderRadius: 2.5 }}
-                                                                                >
-                                                                                    立即结束
-                                                                                </Button>
-                                                                                <Button
-                                                                                    variant="outlined"
-                                                                                    size="small"
-                                                                                    fullWidth
-                                                                                    disabled={isBusy}
-                                                                                    onClick={() => handleResetTimer(timer)}
-                                                                                    sx={{ borderRadius: 2.5 }}
-                                                                                >
-                                                                                    重置计时
-                                                                                </Button>
-                                                                            </React.Fragment>
+                                                                            timer.timer_kind === 'group_independent' ? (
+                                                                                <React.Fragment>
+                                                                                    <Button
+                                                                                        variant="outlined"
+                                                                                        size="small"
+                                                                                        fullWidth
+                                                                                        disabled={isBusy}
+                                                                                        onClick={() => handleTriggerGroupIndependent(timer)}
+                                                                                        sx={{ borderRadius: 2.5 }}
+                                                                                    >
+                                                                                        {isBusy ? '处理中…' : '立即触发'}
+                                                                                    </Button>
+                                                                                    <Button
+                                                                                        variant="outlined"
+                                                                                        size="small"
+                                                                                        fullWidth
+                                                                                        disabled={isBusy}
+                                                                                        onClick={() => handleRescheduleGroupIndependent(timer)}
+                                                                                        sx={{ borderRadius: 2.5 }}
+                                                                                    >
+                                                                                        重新调度
+                                                                                    </Button>
+                                                                                </React.Fragment>
+                                                                            ) : (
+                                                                                <React.Fragment>
+                                                                                    <Button
+                                                                                        variant="outlined"
+                                                                                        size="small"
+                                                                                        fullWidth
+                                                                                        disabled={isBusy}
+                                                                                        onClick={() => handleFinishTimer(timer)}
+                                                                                        sx={{ borderRadius: 2.5 }}
+                                                                                    >
+                                                                                        立即结束
+                                                                                    </Button>
+                                                                                    <Button
+                                                                                        variant="outlined"
+                                                                                        size="small"
+                                                                                        fullWidth
+                                                                                        disabled={isBusy}
+                                                                                        onClick={() => handleResetTimer(timer)}
+                                                                                        sx={{ borderRadius: 2.5 }}
+                                                                                    >
+                                                                                        重置计时
+                                                                                    </Button>
+                                                                                </React.Fragment>
+                                                                            )
                                                                         )}
                                                                     />
                                                                 )}

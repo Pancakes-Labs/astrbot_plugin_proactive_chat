@@ -47,6 +47,13 @@
         var(--md-sys-color-surface);
 }
 
+.tcard.accent-group-independent {
+    --tcard-accent: #0F766E;
+    background:
+        linear-gradient(180deg, rgba(15, 118, 110, 0.07), transparent 34%),
+        var(--md-sys-color-surface);
+}
+
 .tcard.accent-auto-group {
     --tcard-accent: #8B5CF6;
     background:
@@ -291,6 +298,12 @@ body.dark-theme .tcard-hint-dot {
     background: rgba(59, 130, 246, 0.12);
     color: #2563EB;
     border-color: rgba(59, 130, 246, 0.18);
+}
+
+.tcard-badge.accent-group-independent {
+    background: rgba(15, 118, 110, 0.12);
+    color: #0F766E;
+    border-color: rgba(15, 118, 110, 0.18);
 }
 
 .tcard-badge.accent-auto-group {
