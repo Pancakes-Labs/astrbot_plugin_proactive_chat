@@ -25,6 +25,7 @@ from ...utils.astrbot_restart import (
 from ...utils.time_utils import is_quiet_time
 from ..domain.config_keys import (
     ENABLED_KEY,
+    GROUP_INDEPENDENT_SETTINGS_KEY,
     GROUP_SILENCE_SETTINGS_KEY,
     SCHEDULE_SETTINGS_KEY,
     SESSION_DEFAULTS_KEY,
@@ -165,6 +166,7 @@ class PluginCommandService:
     # 只有已登记任务（schedule）才使用“预计发送时间”。
     _TRIGGER_LABELS = {
         "group_silence": "群聊沉默判定剩余",
+        "group_independent": "群聊独立主动消息剩余",
         "auto_trigger": "启动后静默检测剩余",
         "schedule": "预计发送时间",
     }
@@ -232,12 +234,23 @@ class PluginCommandService:
         else:
             lines.append("启动后检测（自动主动消息）：未启用")
 
-        # 沉默判定时长：仅群聊有意义。
+        # 沉默判定时长与独立主动消息：仅群聊有意义。
         if self.support.is_group_session(session_id):
             idle = (session_config.get(GROUP_SILENCE_SETTINGS_KEY, {}) or {}).get(
                 "idle_minutes", 0
             )
             lines.append(f"群聊沉默判定时长：{idle} 分钟")
+            independent_settings = (
+                session_config.get(GROUP_INDEPENDENT_SETTINGS_KEY, {}) or {}
+            )
+            if independent_settings.get("enabled", False):
+                lines.append(
+                    "群聊独立主动消息：启用，"
+                    f"随机间隔 {independent_settings.get('min_interval_minutes', 720)}"
+                    f" - {independent_settings.get('max_interval_minutes', 2160)} 分钟"
+                )
+            else:
+                lines.append("群聊独立主动消息：未启用")
 
         # 发送区间。
         schedule_settings = session_config.get(SCHEDULE_SETTINGS_KEY, {})
@@ -290,6 +303,7 @@ class PluginCommandService:
                 f"主动消息总开关：{'✅ 已启用' if enabled_flag else '⛔ 已关闭'}",
                 f"会话数量：私聊 {friend_count} 个 / 群聊 {group_count} 个",
                 f"运行中计时器：群聊沉默 {len(plugin.group_timers)} 个 / "
+                f"群聊独立计时器 {len(getattr(plugin, 'group_independent_timers', {}) or {})} 个 / "
                 f"启动检测计时器 {len(plugin.auto_trigger_timers)} 个",
                 f"已注册任务：{len(plugin.scheduler.get_jobs()) if plugin.scheduler else 0} 个",
                 f"会话数据量：{len(plugin.session_data)} 个",
@@ -467,6 +481,7 @@ class PluginCommandService:
             # 群聊由沉默计时驱动，不注册持久化定时任务，否则会多出一条主动消息。
             if self.support.is_group_session(session_id):
                 await plugin.scheduler_service.reset_group_silence_timer(session_id)
+                await plugin.scheduler_service.reset_group_independent_timer(session_id)
             else:
                 await plugin.scheduler_service.schedule_next_chat_and_save(
                     session_id, reset_counter=False
@@ -501,6 +516,15 @@ class PluginCommandService:
                     timer.cancel()
                 except Exception:
                     pass
+
+        independent_timer = (getattr(plugin, "group_independent_timers", {}) or {}).pop(
+            session_id, None
+        )
+        if independent_timer is not None:
+            try:
+                independent_timer.cancel()
+            except Exception:
+                pass
 
         async with plugin.data_lock:
             payload = plugin.session_data.get(session_id)
@@ -565,6 +589,9 @@ class PluginCommandService:
                     continue
                 if self.support.is_group_session(session_id):
                     await plugin.scheduler_service.reset_group_silence_timer(session_id)
+                    await plugin.scheduler_service.reset_group_independent_timer(
+                        session_id
+                    )
                 else:
                     await plugin.scheduler_service.schedule_next_chat_and_save(
                         session_id, reset_counter=False

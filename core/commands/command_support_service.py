@@ -234,6 +234,15 @@ class CommandSupportService:
                     "remaining": remaining,
                     "target_time": time.time() + remaining,
                 }
+            # 独立主动消息计时器同样属于群聊会话的待触发来源。
+            independent = getattr(plugin, "group_independent_timers", {}) or {}
+            remaining = self.timer_remaining(independent.get(session_id))
+            if remaining is not None:
+                return {
+                    "kind": "group_independent",
+                    "remaining": remaining,
+                    "target_time": time.time() + remaining,
+                }
 
         remaining = self.timer_remaining(plugin.auto_trigger_timers.get(session_id))
         if remaining is not None:
