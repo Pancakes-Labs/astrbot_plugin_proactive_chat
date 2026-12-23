@@ -27,6 +27,7 @@
         schedule_settings: '🕒',
         startup_check_settings: '🤖',
         group_silence_settings: '🕊️',
+        group_independent_settings: '⏳',
         tts_settings: '🔊',
         segmented_reply_settings: '🔪',
         tool_settings: '🔧',
@@ -53,6 +54,7 @@
         'prompt_settings',
         'startup_check_settings',
         'group_silence_settings',
+        'group_independent_settings',
         'context_settings',
         'schedule_settings',
         'tts_settings',
@@ -88,8 +90,11 @@
             .concat(extraKeys)
             .filter((key) => {
                 if (hiddenKeys.has(key) || !rootItems[key]) return false;
-                // 群聊沉默配置只对群聊有意义，私聊覆写页不应出现。
-                if (key === 'group_silence_settings' && sessionType !== 'group') {
+                // 群聊专属配置只对群聊有意义，私聊覆写页不应出现。
+                if (
+                    (key === 'group_silence_settings' || key === 'group_independent_settings')
+                    && sessionType !== 'group'
+                ) {
                     return false;
                 }
                 return true;
