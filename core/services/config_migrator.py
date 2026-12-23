@@ -22,6 +22,7 @@ from ..domain import config_keys as ck
 from ..domain.prompt_presets import (
     PRESET_REVISION,
     PRESET_REVISION_KEY,
+    build_default_weight_profiles,
     build_preset_templates,
 )
 from ..domain.prompt_templates import (
@@ -561,6 +562,8 @@ def _is_legacy_present(friend: Any, group: Any) -> bool:
 # 出厂模板由 prompt_presets 统一维护，这里只做别名导出：
 # schema 的 default、迁移器与前端预设预览必须共用同一份内容，否则必然漂移。
 FRESH_DEFAULT_TEMPLATES: list[dict[str, Any]] = build_preset_templates()
+# 出厂频率配置组：与 schema 的 default 保持逐字一致。
+FRESH_DEFAULT_WEIGHT_PROFILES: list[dict[str, Any]] = build_default_weight_profiles()
 
 
 def needs_preset_refresh(container: dict[str, Any]) -> bool:
@@ -600,6 +603,8 @@ def apply_preset_templates(container: dict[str, Any]) -> bool:
         container[ck.PROMPT_SETTINGS_KEY] = settings
 
     settings["templates"] = copy.deepcopy(FRESH_DEFAULT_TEMPLATES)
+    # 频率配置组与模板同为出厂体验，随版本一起整组刷新。
+    settings[ck.WEIGHT_PROFILES_KEY] = copy.deepcopy(FRESH_DEFAULT_WEIGHT_PROFILES)
     settings[PRESET_REVISION_KEY] = PRESET_REVISION
     return True
 
@@ -972,6 +977,7 @@ async def apply_pending_disabled_overrides(store: Any, config: Any) -> tuple[int
 
 __all__ = [
     "FRESH_DEFAULT_TEMPLATES",
+    "FRESH_DEFAULT_WEIGHT_PROFILES",
     "LEGACY_FRIEND_PROMPT",
     "LEGACY_GROUP_PROMPT",
     "LEGACY_HISTORY_PROMPTS",

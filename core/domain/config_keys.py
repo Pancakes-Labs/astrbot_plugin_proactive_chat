@@ -39,6 +39,13 @@ OUTPUT_FORMAT_CUSTOM_KEY = "output_format_custom"
 # prompt_settings 内部的抽签去重设置：开关 + 回避窗口（最近 N 条）
 AVOID_REPEAT_TEMPLATE_KEY = "avoid_repeat_template"
 AVOID_REPEAT_WINDOW_KEY = "avoid_repeat_window"
+# 智能提示词模板抽取：开关 + 候选注入方式（all / name）+ 超时秒数
+SMART_TEMPLATE_SELECTION_KEY = "smart_template_selection"
+SMART_TEMPLATE_CONTEXT_MODE_KEY = "smart_template_context_mode"
+SMART_TEMPLATE_TIMEOUT_KEY = "smart_template_timeout_seconds"
+# 频率配置组：命名权重组合列表 + 常规主动消息当前启用的配置组
+WEIGHT_PROFILES_KEY = "weight_profiles"
+ACTIVE_WEIGHT_PROFILE_KEY = "active_weight_profile"
 # 按场景（proactive / decisions / vision）指定 Provider 与模型，含回退链
 MODEL_SETTINGS_KEY = "model_settings"
 CONTEXT_SETTINGS_KEY = "context_settings"
@@ -47,13 +54,19 @@ HISTORY_ARCHIVE_MODE_KEY = "history_archive_mode"
 SCHEDULE_SETTINGS_KEY = "schedule_settings"
 STARTUP_CHECK_SETTINGS_KEY = "startup_check_settings"
 GROUP_SILENCE_SETTINGS_KEY = "group_silence_settings"
+# 群聊独立主动消息：不受群聊活跃影响的独立计时器
+GROUP_INDEPENDENT_SETTINGS_KEY = "group_independent_settings"
+TEMPLATE_PROFILE_KEY = "template_profile"
 TTS_SETTINGS_KEY = "tts_settings"
 SEGMENTED_REPLY_SETTINGS_KEY = "segmented_reply_settings"
 RICH_MEDIA_SETTINGS_KEY = "rich_media_settings"
 TOOL_SETTINGS_KEY = "tool_settings"
 
 # 仅对群聊注入的二级分组：运行时按会话类型选择性合入
-GROUP_ONLY_SECTIONS: tuple[str, ...] = (GROUP_SILENCE_SETTINGS_KEY,)
+GROUP_ONLY_SECTIONS: tuple[str, ...] = (
+    GROUP_SILENCE_SETTINGS_KEY,
+    GROUP_INDEPENDENT_SETTINGS_KEY,
+)
 
 # 会话覆写白名单：与 session_defaults 的二级结构保持同形
 OVERRIDABLE_ROOT_KEYS: frozenset[str] = frozenset(
@@ -67,6 +80,7 @@ OVERRIDABLE_ROOT_KEYS: frozenset[str] = frozenset(
         SCHEDULE_SETTINGS_KEY,
         STARTUP_CHECK_SETTINGS_KEY,
         GROUP_SILENCE_SETTINGS_KEY,
+        GROUP_INDEPENDENT_SETTINGS_KEY,
         TTS_SETTINGS_KEY,
         SEGMENTED_REPLY_SETTINGS_KEY,
         RICH_MEDIA_SETTINGS_KEY,
@@ -115,11 +129,13 @@ LEGACY_ROOT_MAP: dict[str, str] = {
 }
 
 __all__ = [
+    "ACTIVE_WEIGHT_PROFILE_KEY",
     "ADMIN_USERS_KEY",
     "AVOID_REPEAT_TEMPLATE_KEY",
     "AVOID_REPEAT_WINDOW_KEY",
     "CONTEXT_SETTINGS_KEY",
     "ENABLED_KEY",
+    "GROUP_INDEPENDENT_SETTINGS_KEY",
     "GROUP_ONLY_SECTIONS",
     "GROUP_SILENCE_SETTINGS_KEY",
     "HISTORY_ARCHIVE_MODE_KEY",
@@ -137,6 +153,9 @@ __all__ = [
     "OVERRIDABLE_ROOT_KEYS",
     "PERSONA_ID_KEY",
     "PROMPT_SETTINGS_KEY",
+    "SMART_TEMPLATE_CONTEXT_MODE_KEY",
+    "SMART_TEMPLATE_SELECTION_KEY",
+    "SMART_TEMPLATE_TIMEOUT_KEY",
     "RICH_MEDIA_SETTINGS_KEY",
     "SCHEDULE_SETTINGS_KEY",
     "SEGMENTED_REPLY_SETTINGS_KEY",
@@ -144,7 +163,9 @@ __all__ = [
     "SESSION_LIST_KEY",
     "STARTUP_CHECK_SETTINGS_KEY",
     "TELEMETRY_CONFIG_KEY",
+    "TEMPLATE_PROFILE_KEY",
     "TOOL_SETTINGS_KEY",
     "TTS_SETTINGS_KEY",
     "WEB_ADMIN_KEY",
+    "WEIGHT_PROFILES_KEY",
 ]
