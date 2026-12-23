@@ -229,13 +229,18 @@ class EventHandlers:
         except Exception as e:
             logger.debug(f"[主动消息] 获取群聊发送者ID失败喵: {e}")
 
-        # 识别并跳过 Bot 自身消息。
+        # 识别并跳过 Bot 自身消息。自身发言同样证明群聊有动静，
+        # 需要重置沉默计时（仅靠 after_message_sent 可能在部分平台漏掉）。
         self_id = event.get_self_id() or self.plugin.session_data.get(
             normalized_session_id, {}
         ).get("self_id")
         if self_id and sender_id and str(sender_id) == str(self_id):
+            await self.plugin.scheduler_service.reset_group_silence_timer(
+                normalized_session_id
+            )
+            await self._notify_web_console("self_group_message")
             logger.debug(
-                f"[主动消息] 检测到 {self.plugin.session_service.get_session_log_str(session_id)} 的 Bot 自身消息，跳过用户逻辑喵。"
+                f"[主动消息] 检测到 {self.plugin.session_service.get_session_log_str(session_id)} 的 Bot 自身消息，已重置沉默计时并跳过用户逻辑喵。"
             )
             return
 
