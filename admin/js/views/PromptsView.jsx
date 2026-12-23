@@ -20,6 +20,7 @@
 const {
     Box, Typography, Button, TextField, Menu, MenuItem, Divider,
     CircularProgress, Alert, Tooltip, IconButton,
+    Dialog, DialogTitle, DialogContent, DialogActions,
 } = MaterialUI;
 const {
     useState, useEffect, useMemo, useCallback, useRef, useLayoutEffect,
@@ -131,6 +132,10 @@ function PromptsView() {
     const [templates, setTemplates] = useState([]);
     const [dirty, setDirty] = useState(false);
     const [savedAt, setSavedAt] = useState(null);
+    // 频率配置组：命名权重表，用于一键切换不同的模板组合概率。
+    const [weightProfiles, setWeightProfiles] = useState([]);
+    const [activeWeightProfile, setActiveWeightProfile] = useState('');
+    const [profilesOpen, setProfilesOpen] = useState(false);
 
     const [openDeck, setOpenDeck] = useState(readDeckMemory);
     // 挂载即落位：切页回来不重播飞入，只有用户换盒时才由 commitDeck 打开动画。
@@ -198,6 +203,8 @@ function PromptsView() {
             // 沿用旧的页面内键：否则重新取数后 editingKey 指向已不存在的条目，
             // 正在编辑的模态会凭空消失（这是之前"展开态丢失"的根因）。
             setTemplates((prev) => adoptUiKeys(prev, (data.templates || []).map(normalizeItem)));
+            setWeightProfiles(Array.isArray(data.weight_profiles) ? data.weight_profiles : []);
+            setActiveWeightProfile(String(data.active_weight_profile || ''));
             // 重新取数等于回到服务端真相：没保存的草稿必须一起丢掉，
             // 否则它会在下一次保存时被悄悄带进去。
             setDraftNow(null);
@@ -695,6 +702,45 @@ function PromptsView() {
     const saveRef = useRef(save);
     useEffect(() => { saveRef.current = save; });
 
+    const patchProfileWeights = (profileIndex, templateId, value) => {
+        setWeightProfiles((prev) => prev.map((profile, index) => {
+            if (index !== profileIndex) return profile;
+            const weights = { ...(profile.weights || {}) };
+            const trimmed = String(value == null ? '' : value).trim();
+            if (!trimmed) {
+                delete weights[templateId];
+            } else {
+                weights[templateId] = Math.max(0, parseInt(trimmed, 10) || 0);
+            }
+            return { ...profile, weights };
+        }));
+    };
+
+    // 频率配置组保存：与模板一起提交，避免只存了权重却丢掉草稿。
+    const saveProfiles = async () => {
+        setSaving(true);
+        setError('');
+        try {
+            const data = await api.updatePromptProfiles({
+                templates: stripUiKey(templatesRef.current),
+                weight_profiles: weightProfiles,
+                active_weight_profile: activeWeightProfile,
+            });
+            setWeightProfiles(Array.isArray(data.weight_profiles) ? data.weight_profiles : []);
+            setActiveWeightProfile(String(data.active_weight_profile || ''));
+            setTemplates((prev) => adoptUiKeys(prev, (data.templates || []).map(normalizeItem)));
+            setDirty(false);
+            setProfilesOpen(false);
+            if (window.Toast) window.Toast.success('频率配置组已保存', { title: '保存成功' });
+            return true;
+        } catch (e) {
+            setError(e.message || '保存失败');
+            return false;
+        } finally {
+            setSaving(false);
+        }
+    };
+
     const simulate = async (sessionType) => {
         if (!sessionType) return;
         setSimulating(true);
@@ -1000,6 +1046,16 @@ function PromptsView() {
                                 <span className="pv-hero-btn-icon" aria-hidden="true">◎</span>
                                 抽样透视
                             </Button>
+
+                            <Button
+                                size="small"
+                                variant="outlined"
+                                className="pv-hero-btn"
+                                onClick={() => setProfilesOpen(true)}
+                            >
+                                <span className="pv-hero-btn-icon" aria-hidden="true">♺</span>
+                                频率配置组
+                            </Button>
                         </Box>
 
                         {/* 常驻控件：搜索、数据工具、保存状态。三者同高同圆角。 */}
@@ -1227,6 +1283,69 @@ function PromptsView() {
                         </Box>
                     ))}
                 </Box>
+
+                <Dialog
+                    open={profilesOpen}
+                    onClose={() => setProfilesOpen(false)}
+                    maxWidth="md"
+                    fullWidth
+                    PaperProps={{ sx: { borderRadius: 3 } }}
+                >
+                    <DialogTitle sx={{ fontWeight: 800, pb: 1 }}>频率配置组</DialogTitle>
+                    <DialogContent dividers>
+                        <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
+                            每个配置组是一份命名权重表：按模板 ID 覆盖权重，填 0 或留空表示不参与抽取，未列出的模板保持原权重。
+                        </Typography>
+                        <TextField
+                            select
+                            size="small"
+                            label="常规主动消息使用的配置组"
+                            value={activeWeightProfile}
+                            onChange={(e) => setActiveWeightProfile(e.target.value)}
+                            sx={{ mb: 2, minWidth: 280 }}
+                        >
+                            <MenuItem value="">不启用配置组</MenuItem>
+                            {weightProfiles.map((profile) => (
+                                <MenuItem key={profile.id} value={profile.id}>
+                                    {profile.name || profile.id}
+                                </MenuItem>
+                            ))}
+                        </TextField>
+                        {weightProfiles.map((profile, profileIndex) => (
+                            <Box key={profile.id || profileIndex} sx={{ mb: 2.5 }}>
+                                <Typography variant="subtitle2" sx={{ fontWeight: 700 }}>
+                                    {profile.name || profile.id}
+                                </Typography>
+                                {profile.description && (
+                                    <Typography variant="caption" color="text.secondary" sx={{ display: 'block', mb: 1 }}>
+                                        {profile.description}
+                                    </Typography>
+                                )}
+                                <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: 1 }}>
+                                    {templates
+                                        .filter((item) => item.scope === 'group' || item.scope === '')
+                                        .map((item) => (
+                                            <TextField
+                                                key={`${profile.id}-${item.id}`}
+                                                size="small"
+                                                type="number"
+                                                label={item.name || item.id}
+                                                value={(profile.weights || {})[item.id] ?? ''}
+                                                onChange={(e) => patchProfileWeights(profileIndex, item.id, e.target.value)}
+                                                placeholder="保持原权重"
+                                            />
+                                        ))}
+                                </Box>
+                            </Box>
+                        ))}
+                    </DialogContent>
+                    <DialogActions sx={{ px: 3, py: 1.5 }}>
+                        <Button onClick={() => setProfilesOpen(false)}>取消</Button>
+                        <Button variant="contained" onClick={saveProfiles} disabled={saving}>
+                            {saving ? '保存中...' : '保存配置组'}
+                        </Button>
+                    </DialogActions>
+                </Dialog>
 
                 {deck && (
                     <DeckSection
