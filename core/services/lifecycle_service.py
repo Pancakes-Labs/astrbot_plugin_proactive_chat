@@ -178,6 +178,12 @@ class LifecycleService:
             await plugin.scheduler_service.setup_auto_triggers_for_enabled_sessions()
             logger.info("[主动消息] 自动主动消息触发器初始化完成喵。")
 
+            if getattr(plugin, "_terminating", False):
+                return
+
+            await plugin.scheduler_service.setup_group_independent_timers()
+            logger.info("[主动消息] 群聊独立主动消息计时器初始化完成喵。")
+
             if not allow_retry:
                 plugin._startup_finalized = True
 
@@ -348,6 +354,16 @@ class LifecycleService:
                 logger.warning(f"[主动消息] 取消自动触发计时器时出错喵: {e}")
         plugin.auto_trigger_timers.clear()
         logger.info(f"[主动消息] 已取消 {auto_trigger_count} 个自动触发计时器喵。")
+
+        # 取消所有群聊独立主动消息计时器。
+        independent_count = len(plugin.group_independent_timers)
+        for session_id, timer in list(plugin.group_independent_timers.items()):
+            try:
+                timer.cancel()
+            except Exception as e:
+                logger.warning(f"[主动消息] 取消群聊独立计时器时出错喵: {e}")
+        plugin.group_independent_timers.clear()
+        logger.info(f"[主动消息] 已取消 {independent_count} 个群聊独立计时器喵。")
 
         # 按下述顺序收尾：等待启动任务 -> 遥测 -> 保存数据 -> 停止外部组件。
         try:
