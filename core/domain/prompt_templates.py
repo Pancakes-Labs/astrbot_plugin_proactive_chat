@@ -25,16 +25,24 @@ import random
 from typing import Any
 
 from .config_keys import (
+    ACTIVE_WEIGHT_PROFILE_KEY,
     AVOID_REPEAT_TEMPLATE_KEY,
     AVOID_REPEAT_WINDOW_KEY,
     OUTPUT_FORMAT_CUSTOM_KEY,
     OUTPUT_FORMAT_KEY,
     PROMPT_SETTINGS_KEY,
+    WEIGHT_PROFILES_KEY,
 )
 
 # 配置键与默认值集中定义，避免各层重复硬编码。
 TEMPLATES_KEY = "templates"
 DEFAULT_TEMPLATE_WEIGHT = 100
+WEIGHT_PROFILE_KEY_FIELD = "__template_key"
+WEIGHT_PROFILE_TEMPLATE_KEY = "weight_profile"
+PROFILE_WEIGHTS_KEY = "weights"
+PROFILE_ID_KEY = "id"
+PROFILE_NAME_KEY = "name"
+PROFILE_DESCRIPTION_KEY = "description"
 # 抽签去重：默认关闭，窗口默认回避最近 1 条（即连续两条不同）。
 DEFAULT_AVOID_REPEAT = False
 DEFAULT_AVOID_WINDOW = 1
@@ -298,6 +306,126 @@ def build_candidate_pool(
     ]
 
 
+def normalize_weight_profiles(value: Any) -> list[dict[str, Any]]:
+    """归一化频率配置组列表，只保留结构合法的条目。"""
+    if not isinstance(value, list):
+        return []
+    result: list[dict[str, Any]] = []
+    for raw in value:
+        if not isinstance(raw, dict):
+            continue
+        profile_id = _as_text(raw.get(PROFILE_ID_KEY))
+        name = _as_text(raw.get(PROFILE_NAME_KEY))
+        if not profile_id and not name:
+            continue
+        weights_raw = raw.get(PROFILE_WEIGHTS_KEY)
+        weights: dict[str, int] = {}
+        if isinstance(weights_raw, dict):
+            for key, weight in weights_raw.items():
+                template_id = _as_text(key)
+                if not template_id:
+                    continue
+                if isinstance(weight, bool) or not isinstance(weight, (int, float)):
+                    continue
+                if not math.isfinite(weight):
+                    continue
+                weights[template_id] = max(int(weight), 0)
+        profile: dict[str, Any] = {
+            PROFILE_ID_KEY: profile_id or name,
+            PROFILE_NAME_KEY: name or profile_id,
+            PROFILE_DESCRIPTION_KEY: _as_text(
+                raw.get(PROFILE_DESCRIPTION_KEY) or raw.get("desc")
+            ),
+            PROFILE_WEIGHTS_KEY: weights,
+            WEIGHT_PROFILE_KEY_FIELD: WEIGHT_PROFILE_TEMPLATE_KEY,
+        }
+        for key, extra in raw.items():
+            if key not in profile:
+                profile[key] = extra
+        result.append(profile)
+    return result
+
+
+def get_weight_profiles(section: Any) -> list[dict[str, Any]]:
+    """从配置段读取频率配置组列表（统一入口）。"""
+    if not isinstance(section, dict):
+        return []
+    settings = section.get(PROMPT_SETTINGS_KEY)
+    if isinstance(settings, dict):
+        return normalize_weight_profiles(settings.get(WEIGHT_PROFILES_KEY))
+    return normalize_weight_profiles(section.get(WEIGHT_PROFILES_KEY))
+
+
+def get_profile_weights(section: Any, profile_id: Any) -> dict[str, int]:
+    """读取指定频率配置组的权重表；配置组不存在时返回空字典。"""
+    target = _as_text(profile_id)
+    if not target:
+        return {}
+    for profile in get_weight_profiles(section):
+        if profile.get(PROFILE_ID_KEY) == target:
+            weights = profile.get(PROFILE_WEIGHTS_KEY)
+            return dict(weights) if isinstance(weights, dict) else {}
+    return {}
+
+
+def apply_weight_profile(
+    pool: list[dict[str, Any]], weights: dict[str, int]
+) -> list[dict[str, Any]]:
+    """按频率配置组调整候选池权重，权重为 0 的模板直接从池中移除。
+
+    未被配置组提及的模板保持原有权重，方便只压制少数模板而不必列出全部。
+    """
+    if not pool or not weights:
+        return pool
+    result: list[dict[str, Any]] = []
+    for item in pool:
+        template_id = str(item.get("id") or "")
+        if template_id not in weights:
+            result.append(item)
+            continue
+        weight = max(int(weights[template_id] or 0), 0)
+        if weight <= 0:
+            continue
+        adjusted = dict(item)
+        adjusted["weight"] = weight
+        result.append(adjusted)
+    return result
+
+
+def resolve_active_profile_id(section: Any) -> str:
+    """解析当前应使用的频率配置组 id。
+
+    常规主动消息读 prompt_settings.active_weight_profile；
+    群聊独立主动消息由调用方显式传入 template_profile，不走这里。
+    """
+    if not isinstance(section, dict):
+        return ""
+    settings = section.get(PROMPT_SETTINGS_KEY)
+    if not isinstance(settings, dict):
+        settings = section
+    return _as_text(settings.get(ACTIVE_WEIGHT_PROFILE_KEY))
+
+
+def resolve_candidate_pool(
+    section: Any,
+    *,
+    session_type: str = "",
+    profile: Any = None,
+) -> list[dict[str, Any]]:
+    """构建应用频率配置组后的真实候选池。
+
+    profile 显式给出时优先用它，否则读取 prompt_settings.active_weight_profile。
+    """
+    pool = build_candidate_pool(section, session_type=session_type)
+    profile_id = _as_text(profile) or resolve_active_profile_id(section)
+    if not profile_id:
+        return pool
+    weights = get_profile_weights(section, profile_id)
+    if not weights:
+        return pool
+    return apply_weight_profile(pool, weights)
+
+
 def template_digest(template: Any) -> str:
     """模板正文摘要，用于在 id 缺失或重复时唯一定位条目。
 
@@ -374,6 +502,7 @@ def resolve_active_template(
     section: Any,
     *,
     session_type: str = "",
+    profile: Any = None,
     weighted: bool = True,
     rng: random.Random | None = None,
     avoid: Any = None,
@@ -383,10 +512,15 @@ def resolve_active_template(
     weighted 默认为 True：多模板机制本身要求按权重抽样，
     只有显式传 False（如一次性预览或测试）才会固定取第一条。
 
+    profile 显式给出时套用该频率配置组的权重。
     avoid 为需要回避的模板指纹列表（新的在前）。调用方负责按配置决定是否
     传入；预览与预演不传，避免结果随会话历史漂移。
     """
-    pool = build_candidate_pool(section, session_type=session_type)
+    pool = resolve_candidate_pool(
+        section,
+        session_type=session_type,
+        profile=profile,
+    )
     if not pool:
         return None
     if avoid:
@@ -398,6 +532,7 @@ def resolve_active_prompt(
     section: Any,
     *,
     session_type: str = "",
+    profile: Any = None,
     weighted: bool = False,
     rng: random.Random | None = None,
     avoid: Any = None,
@@ -406,6 +541,7 @@ def resolve_active_prompt(
     template = resolve_active_template(
         section,
         session_type=session_type,
+        profile=profile,
         weighted=weighted,
         rng=rng,
         avoid=avoid,
@@ -506,28 +642,40 @@ __all__ = [
     "MIGRATED_TEMPLATE_ID",
     "OUTPUT_FORMAT_CUSTOM",
     "OUTPUT_FORMAT_DEFAULT",
+    "PROFILE_DESCRIPTION_KEY",
+    "PROFILE_ID_KEY",
+    "PROFILE_NAME_KEY",
+    "PROFILE_WEIGHTS_KEY",
     "PROMPT_SETTINGS_KEY",
     "SCOPE_ANY",
     "SCOPE_FRIEND",
     "SCOPE_GROUP",
     "TEMPLATES_KEY",
     "TEMPLATE_KEY_FIELD",
+    "WEIGHT_PROFILE_KEY_FIELD",
+    "WEIGHT_PROFILE_TEMPLATE_KEY",
+    "apply_weight_profile",
     "build_candidate_pool",
     "compute_probabilities",
     "enabled_templates",
     "filter_avoided_pool",
     "get_avoid_repeat",
     "get_output_format",
+    "get_profile_weights",
     "get_templates",
+    "get_weight_profiles",
     "legacy_role_kind",
     "normalize_output_format",
     "normalize_scope",
     "normalize_template",
     "normalize_templates",
+    "normalize_weight_profiles",
     "pick_template",
     "pick_template_index",
+    "resolve_active_profile_id",
     "resolve_active_prompt",
     "resolve_active_template",
+    "resolve_candidate_pool",
     "scope_matches",
     "session_type_of",
     "template_digest",

@@ -21,9 +21,11 @@ from typing import Any
 from astrbot.api import logger
 
 from ..domain.prompt_templates import (
+    apply_weight_profile,
     build_candidate_pool,
     filter_avoided_pool,
     get_avoid_repeat,
+    get_profile_weights,
     pick_template,
     resolve_active_template,
     session_type_of,
@@ -218,11 +220,12 @@ class PromptPresetService:
         scheduled_at: float | None = None,
         force: bool = False,
         extra_avoid: Any = None,
+        profile: str | None = None,
     ) -> dict[str, Any] | None:
         """为当前排期轮次准备预选模板。
 
         只有同一轮次且模板仍可用的预选才会被复用，
-        上一轮遗留的预选一律重抽。
+        上一轮遗留的预选一律重抽。profile 非空时套用该频率配置组权重。
         """
         payload = self._session_payload(session_id)
         if payload is None:
@@ -243,19 +246,23 @@ class PromptPresetService:
         template = resolve_active_template(
             session_config,
             session_type=session_type,
+            profile=profile,
             rng=random.Random(),
             avoid=avoid,
         )
         blocked = {str(item) for item in extra_avoid or [] if item}
         if template is not None and blocked & {template_fingerprint(template)}:
             # 先排除被禁用的候选，再套用近期回避规则，最后抽样。
+            base_pool = build_candidate_pool(session_config, session_type=session_type)
             pool = [
-                item
-                for item in build_candidate_pool(
-                    session_config, session_type=session_type
-                )
-                if template_fingerprint(item) not in blocked
+                item for item in base_pool if template_fingerprint(item) not in blocked
             ]
+            if profile:
+                weights = get_profile_weights(session_config, profile)
+                if weights:
+                    adjusted = apply_weight_profile(pool, weights)
+                    # 配置组把所有候选压到 0 时回落到未套用配置组的池，避免本轮无模板。
+                    pool = adjusted or pool
             pool = filter_avoided_pool(pool, avoid)
             template = pick_template(pool, weighted=True, rng=random.Random())
         if template is None:

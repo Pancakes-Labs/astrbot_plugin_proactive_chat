@@ -18,10 +18,12 @@ from typing import Any
 from astrbot.api import logger
 
 from ..domain.config_keys import (
+    ACTIVE_WEIGHT_PROFILE_KEY,
     OUTPUT_FORMAT_CUSTOM_KEY,
     OUTPUT_FORMAT_KEY,
     PROMPT_SETTINGS_KEY,
     SESSION_DEFAULTS_KEY,
+    WEIGHT_PROFILES_KEY,
 )
 from ..domain.prompt_contract import build_instruction_text, build_prompt_layers
 from ..domain.prompt_placeholders import (
@@ -48,8 +50,11 @@ from ..domain.prompt_templates import (
     compute_probabilities,
     get_output_format,
     get_templates,
+    get_weight_profiles,
     normalize_templates,
+    normalize_weight_profiles,
     pick_template_index,
+    resolve_active_profile_id,
     resolve_active_template,
 )
 from ..domain.tool_policy import ToolPolicy
@@ -113,15 +118,16 @@ class PromptAdminService:
     # 列表载荷
     # ------------------------------------------------------------------
     def build_list_payload(self) -> dict[str, Any]:
-        """构建提示词页的列表载荷：模板 + 各池概率分布。"""
+        """构建提示词页的列表载荷：模板 + 各池概率分布 + 频率配置组。"""
         templates = self.read_templates()
         settings = self._prompt_settings()
+        section = {PROMPT_SETTINGS_KEY: settings}
+        profiles = get_weight_profiles(section)
+        active_profile = resolve_active_profile_id(section)
 
         pools: dict[str, Any] = {}
         for session_type, label in (("friend", "私聊"), ("group", "群聊")):
-            pool = build_candidate_pool(
-                {PROMPT_SETTINGS_KEY: settings}, session_type=session_type
-            )
+            pool = build_candidate_pool(section, session_type=session_type)
             pools[session_type] = {
                 "label": label,
                 "count": len(pool),
@@ -132,12 +138,12 @@ class PromptAdminService:
         return {
             "templates": templates,
             "pools": pools,
+            "weight_profiles": profiles,
+            "active_weight_profile": active_profile,
             "preset_revision": PRESET_REVISION,
             "stored_revision": settings.get(PRESET_REVISION_KEY),
-            "output_format": get_output_format({PROMPT_SETTINGS_KEY: settings})[0],
-            "output_format_custom": get_output_format({PROMPT_SETTINGS_KEY: settings})[
-                1
-            ],
+            "output_format": get_output_format(section)[0],
+            "output_format_custom": get_output_format(section)[1],
             "total_weight": sum(int(item.get("weight") or 0) for item in templates),
             "enabled_count": sum(1 for item in templates if item.get("enabled")),
             "headers": {"intent": HEADER_INTENT, "final": HEADER_FINAL},
@@ -195,6 +201,24 @@ class PromptAdminService:
         settings = self._prompt_settings(create=True)
         settings["templates"] = kept
         settings[PRESET_REVISION_KEY] = PRESET_REVISION
+        return warnings
+
+    def save_weight_profiles(
+        self, raw_profiles: Any, active_profile: Any = None
+    ) -> list[str]:
+        """保存频率配置组列表与常规主动消息当前启用的配置组。"""
+        warnings: list[str] = []
+        if not isinstance(raw_profiles, list):
+            return ["频率配置组必须是数组，已忽略本次提交。"]
+        profiles = normalize_weight_profiles(raw_profiles)
+        if len(profiles) != len(raw_profiles):
+            warnings.append(
+                f"有 {len(raw_profiles) - len(profiles)} 组配置不是合法对象或缺少 id/name，已忽略。"
+            )
+        settings = self._prompt_settings(create=True)
+        settings[WEIGHT_PROFILES_KEY] = profiles
+        if active_profile is not None:
+            settings[ACTIVE_WEIGHT_PROFILE_KEY] = str(active_profile or "").strip()
         return warnings
 
     def apply_preset(self) -> int:
