@@ -136,6 +136,8 @@ function PromptsView() {
     const [weightProfiles, setWeightProfiles] = useState([]);
     const [activeWeightProfile, setActiveWeightProfile] = useState('');
     const [profilesOpen, setProfilesOpen] = useState(false);
+    const [profilesDirty, setProfilesDirty] = useState(false);
+    const profilesDirtyRef = useRef(false);
 
     const [openDeck, setOpenDeck] = useState(readDeckMemory);
     // 挂载即落位：切页回来不重播飞入，只有用户换盒时才由 commitDeck 打开动画。
@@ -176,6 +178,7 @@ function PromptsView() {
     const draftRef = useRef(null);
     useEffect(() => { dirtyRef.current = dirty; }, [dirty]);
     useEffect(() => { templatesRef.current = templates; }, [templates]);
+    useEffect(() => { profilesDirtyRef.current = profilesDirty; }, [profilesDirty]);
 
     /** 同时写 ref 与 state：草稿需要「立刻可读、随后重渲染」。 */
     const setDraftNow = useCallback((next) => {
@@ -198,17 +201,24 @@ function PromptsView() {
             if (seq !== loadSeqRef.current) return;
             // 有未保存改动、或有一张还没提交的草稿时，不接受后台同步：
             // 否则用户刚填的内容会凭空消失。草稿不计入 dirty，
-            // 所以这里必须单独判一次 draftRef。
-            if (silent && (dirtyRef.current || draftRef.current)) return;
+            // 所以这里必须单独判一次 draftRef；配置组同理。
+            const skipTemplates = silent && (dirtyRef.current || draftRef.current);
+            const skipProfiles = silent && profilesDirtyRef.current;
+            if (skipTemplates && skipProfiles) return;
             // 沿用旧的页面内键：否则重新取数后 editingKey 指向已不存在的条目，
             // 正在编辑的模态会凭空消失（这是之前"展开态丢失"的根因）。
-            setTemplates((prev) => adoptUiKeys(prev, (data.templates || []).map(normalizeItem)));
-            setWeightProfiles(Array.isArray(data.weight_profiles) ? data.weight_profiles : []);
-            setActiveWeightProfile(String(data.active_weight_profile || ''));
-            // 重新取数等于回到服务端真相：没保存的草稿必须一起丢掉，
-            // 否则它会在下一次保存时被悄悄带进去。
-            setDraftNow(null);
-            setDirty(false);
+            if (!skipTemplates) {
+                setTemplates((prev) => adoptUiKeys(prev, (data.templates || []).map(normalizeItem)));
+                // 重新取数等于回到服务端真相：没保存的草稿必须一起丢掉，
+                // 否则它会在下一次保存时被悄悄带进去。
+                setDraftNow(null);
+                setDirty(false);
+            }
+            if (!skipProfiles) {
+                setWeightProfiles(Array.isArray(data.weight_profiles) ? data.weight_profiles : []);
+                setActiveWeightProfile(String(data.active_weight_profile || ''));
+                setProfilesDirty(false);
+            }
             setSavedAt(Date.now());
         } catch (e) {
             if (seq !== loadSeqRef.current) return;
@@ -231,7 +241,10 @@ function PromptsView() {
         return () => window.removeEventListener('proactive:data-updated', onUpdated);
     }, [load]);
 
-    const decks = useMemo(() => buildDecks(templates), [templates]);
+    const decks = useMemo(
+        () => buildDecks(templates, weightProfiles, activeWeightProfile),
+        [templates, weightProfiles, activeWeightProfile],
+    );
     const deck = openDeck ? decks[openDeck] : null;
 
     const enabledCount = useMemo(
@@ -487,7 +500,8 @@ function PromptsView() {
             ];
         }
         const target = decks[item.scope];
-        return (target && target.prob[item.__ui_key]) || 0;
+        const prob = target ? target.prob[item.__ui_key] : 0;
+        return prob == null ? 0 : prob;
     }, [decks, draft]);
 
     const shareOf = useCallback((item) => {
@@ -703,6 +717,9 @@ function PromptsView() {
     useEffect(() => { saveRef.current = save; });
 
     const patchProfileWeights = (profileIndex, templateId, value) => {
+        if (saving) return;
+        setProfilesDirty(true);
+        setSimulateResult(null);
         setWeightProfiles((prev) => prev.map((profile, index) => {
             if (index !== profileIndex) return profile;
             const weights = { ...(profile.weights || {}) };
@@ -716,22 +733,28 @@ function PromptsView() {
         }));
     };
 
-    // 频率配置组保存：与模板一起提交，避免只存了权重却丢掉草稿。
+    // 频率配置组保存：只提交配置组字段，不携带也未回写本地模板草稿与脏状态。
     const saveProfiles = async () => {
+        if (saving) return;
         setSaving(true);
         setError('');
+        loadSeqRef.current += 1;
         try {
             const data = await api.updatePromptProfiles({
-                templates: stripUiKey(templatesRef.current),
                 weight_profiles: weightProfiles,
                 active_weight_profile: activeWeightProfile,
             });
             setWeightProfiles(Array.isArray(data.weight_profiles) ? data.weight_profiles : []);
             setActiveWeightProfile(String(data.active_weight_profile || ''));
-            setTemplates((prev) => adoptUiKeys(prev, (data.templates || []).map(normalizeItem)));
-            setDirty(false);
+            setProfilesDirty(false);
+            setSavedAt(Date.now());
             setProfilesOpen(false);
-            if (window.Toast) window.Toast.success('频率配置组已保存', { title: '保存成功' });
+            const warnings = data.warnings || [];
+            if (window.Toast && warnings.length) {
+                window.Toast.warning(warnings[0], { title: '频率配置组已保存（有提示）' });
+            } else if (window.Toast) {
+                window.Toast.success('频率配置组已保存', { title: '保存成功' });
+            }
             return true;
         } catch (e) {
             setError(e.message || '保存失败');
@@ -749,10 +772,12 @@ function PromptsView() {
                 session_type: sessionType,
                 rounds: 2000,
                 // 有未保存改动或有草稿时都要带上草稿数据，否则预演结果与
-                // 左侧概率面板不是同一份数据。
+                // 左侧概率面板不是同一份数据；配置组草稿也一并带上。
                 templates: (dirtyRef.current || draftRef.current)
                     ? stripUiKey(submittedTemplates())
                     : undefined,
+                weight_profiles: weightProfiles,
+                active_weight_profile: activeWeightProfile,
             });
             setSimulateResult(data);
         } catch (e) {
@@ -760,6 +785,14 @@ function PromptsView() {
         } finally {
             setSimulating(false);
         }
+    };
+
+    // 关闭配置组弹窗时若还有未保存修改，给出确认避免误关丢失。
+    const closeProfilesDialog = () => {
+        if (saving) return;
+        if (profilesDirty && !window.confirm('频率配置组有未保存的修改，确定关闭吗？')) return;
+        if (profilesDirty) load(true);
+        setProfilesOpen(false);
     };
 
     const previewSeqRef = useRef(0);
@@ -920,7 +953,7 @@ function PromptsView() {
     // 有未保存改动或未提交的草稿时拦截关页，避免误丢。
     useEffect(() => {
         const onBeforeUnload = (event) => {
-            if (!dirtyRef.current && !draftRef.current) return undefined;
+            if (!dirtyRef.current && !draftRef.current && !profilesDirtyRef.current) return undefined;
             event.preventDefault();
             event.returnValue = '';
             return '';
@@ -1182,7 +1215,7 @@ function PromptsView() {
                     </Box>
                 </MenuItem>
                 <Divider />
-                {dirty && (
+                {(dirty || profilesDirty) && (
                     <MenuItem onClick={doDiscard}>
                         <Box className="pv-menu-item">
                             丢弃未保存改动
@@ -1286,7 +1319,7 @@ function PromptsView() {
 
                 <Dialog
                     open={profilesOpen}
-                    onClose={() => setProfilesOpen(false)}
+                    onClose={closeProfilesDialog}
                     maxWidth="md"
                     fullWidth
                     PaperProps={{ sx: { borderRadius: 3 } }}
@@ -1294,14 +1327,19 @@ function PromptsView() {
                     <DialogTitle sx={{ fontWeight: 800, pb: 1 }}>频率配置组</DialogTitle>
                     <DialogContent dividers>
                         <Typography variant="body2" color="text.secondary" sx={{ mb: 1.5 }}>
-                            每个配置组是一份命名权重表：按模板 ID 覆盖权重，填 0 或留空表示不参与抽取，未列出的模板保持原权重。
+                            每个配置组是一份命名权重表：按模板 ID 覆盖权重，填 0 表示不参与抽取，留空或未列出的模板保持原权重。
                         </Typography>
                         <TextField
                             select
                             size="small"
+                            disabled={saving}
                             label="常规主动消息使用的配置组"
                             value={activeWeightProfile}
-                            onChange={(e) => setActiveWeightProfile(e.target.value)}
+                            onChange={(e) => {
+                                setActiveWeightProfile(e.target.value);
+                                setProfilesDirty(true);
+                                setSimulateResult(null);
+                            }}
                             sx={{ mb: 2, minWidth: 280 }}
                         >
                             <MenuItem value="">不启用配置组</MenuItem>
@@ -1324,11 +1362,12 @@ function PromptsView() {
                                 <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(220px, 1fr))', gap: 1 }}>
                                     {templates
                                         .filter((item) => item.scope === 'group' || item.scope === '')
-                                        .map((item) => (
+                                        .map((item, itemIndex) => (
                                             <TextField
-                                                key={`${profile.id}-${item.id}`}
+                                                key={`${profile.id}-${item.id}-${itemIndex}`}
                                                 size="small"
                                                 type="number"
+                                                disabled={saving}
                                                 label={item.name || item.id}
                                                 value={(profile.weights || {})[item.id] ?? ''}
                                                 onChange={(e) => patchProfileWeights(profileIndex, item.id, e.target.value)}
@@ -1340,7 +1379,7 @@ function PromptsView() {
                         ))}
                     </DialogContent>
                     <DialogActions sx={{ px: 3, py: 1.5 }}>
-                        <Button onClick={() => setProfilesOpen(false)}>取消</Button>
+                        <Button onClick={closeProfilesDialog} disabled={saving}>取消</Button>
                         <Button variant="contained" onClick={saveProfiles} disabled={saving}>
                             {saving ? '保存中...' : '保存配置组'}
                         </Button>
