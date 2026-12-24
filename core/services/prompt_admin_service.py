@@ -46,7 +46,6 @@ from ..domain.prompt_presets import (
 )
 from ..domain.prompt_templates import (
     OUTPUT_FORMAT_CUSTOM,
-    build_candidate_pool,
     compute_probabilities,
     get_output_format,
     get_templates,
@@ -56,6 +55,7 @@ from ..domain.prompt_templates import (
     pick_template_index,
     resolve_active_profile_id,
     resolve_active_template,
+    resolve_candidate_pool,
 )
 from ..domain.tool_policy import ToolPolicy
 
@@ -127,7 +127,7 @@ class PromptAdminService:
 
         pools: dict[str, Any] = {}
         for session_type, label in (("friend", "私聊"), ("group", "群聊")):
-            pool = build_candidate_pool(section, session_type=session_type)
+            pool = resolve_candidate_pool(section, session_type=session_type)
             pools[session_type] = {
                 "label": label,
                 "count": len(pool),
@@ -211,9 +211,10 @@ class PromptAdminService:
         if not isinstance(raw_profiles, list):
             return ["频率配置组必须是数组，已忽略本次提交。"]
         profiles = normalize_weight_profiles(raw_profiles)
-        if len(profiles) != len(raw_profiles):
+        removed = len(raw_profiles) - len(profiles)
+        if removed:
             warnings.append(
-                f"有 {len(raw_profiles) - len(profiles)} 组配置不是合法对象或缺少 id/name，已忽略。"
+                f"有 {removed} 组配置不是合法对象、缺少 id/name 或 id 重复，已忽略。"
             )
         settings = self._prompt_settings(create=True)
         settings[WEIGHT_PROFILES_KEY] = profiles
@@ -524,17 +525,24 @@ class PromptAdminService:
         rounds: int = SIMULATE_DEFAULT_ROUNDS,
         seed: int | None = None,
         draft_templates: Any = None,
+        draft_profiles: Any = None,
+        active_profile: Any = None,
     ) -> dict[str, Any]:
         """真实跑 N 次抽样，返回分布与偏差提示。
 
         用途是让用户直观看到权重是否合理：如果某两条实际占比接近，
         说明它们的权重差在体感上毫无意义，需要重新分配。
+        抽样候选池与运行期一致套用活动频率配置组（或前端传入的配置组草稿）。
         """
         rounds = max(
             1, min(int(rounds or SIMULATE_DEFAULT_ROUNDS), SIMULATE_MAX_ROUNDS)
         )
         settings, _ = self._resolve_settings(draft_templates)
-        pool = build_candidate_pool(
+        if isinstance(draft_profiles, list):
+            settings[WEIGHT_PROFILES_KEY] = normalize_weight_profiles(draft_profiles)
+        if active_profile is not None:
+            settings[ACTIVE_WEIGHT_PROFILE_KEY] = str(active_profile or "").strip()
+        pool = resolve_candidate_pool(
             {PROMPT_SETTINGS_KEY: settings}, session_type=session_type
         )
         if not pool:
