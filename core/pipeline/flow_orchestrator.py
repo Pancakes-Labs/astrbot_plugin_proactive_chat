@@ -135,6 +135,20 @@ class FlowOrchestrator:
         """
         plugin = self.plugin
         session_id = ctx.session_id
+        if error is not None:
+            logger.error("[主动消息] check_and_chat 任务发生致命错误喵:")
+            logger.error(f"[主动消息] 错误类型喵: {type(error).__name__}")
+            logger.error(f"[主动消息] 错误信息喵: {error}")
+
+        if error is not None and plugin.telemetry and plugin.telemetry.enabled:
+            plugin._track_task(
+                asyncio.create_task(
+                    plugin.telemetry.track_error(
+                        error, module="core.chat_flow.check_and_chat"
+                    )
+                )
+            )
+
         # 独立链路异常只清理可能残留的排期字段，下一轮由独立计时器回调负责重排。
         if ctx.trigger is TriggerSource.GROUP_INDEPENDENT:
             try:
@@ -146,11 +160,6 @@ class FlowOrchestrator:
             except Exception as clean_e:  # noqa: BLE001
                 logger.debug(f"[主动消息] 清理独立任务排期状态失败喵: {clean_e}")
             return
-
-        if error is not None:
-            logger.error("[主动消息] check_and_chat 任务发生致命错误喵:")
-            logger.error(f"[主动消息] 错误类型喵: {type(error).__name__}")
-            logger.error(f"[主动消息] 错误信息喵: {error}")
 
         try:
             async with plugin.data_lock:
@@ -185,15 +194,6 @@ class FlowOrchestrator:
         if cancelled[0]:
             logger.info(
                 f"[主动消息] {plugin.session_service.get_session_log_str(session_id)} 的主动消息已被取消，错误兜底跳过重新排期喵。"
-            )
-
-        if error is not None and plugin.telemetry and plugin.telemetry.enabled:
-            plugin._track_task(
-                asyncio.create_task(
-                    plugin.telemetry.track_error(
-                        error, module="core.chat_flow.check_and_chat"
-                    )
-                )
             )
 
     # ------------------------------------------------------------------
