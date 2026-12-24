@@ -88,6 +88,18 @@ class LifecycleService:
         plugin.scheduler = AsyncIOScheduler(timezone=plugin.timezone)
         plugin.scheduler.start()
 
+        # 独立主动消息计时器不依赖 APScheduler 且链路自包含：数据加载完立即挂载并启动看门狗，
+        # 即使平台适配器尚未就绪也不会漏掉本轮倒计时；finalize_startup 再按生效配置对齐一次。
+        try:
+            await plugin.scheduler_service.setup_group_independent_timers()
+            start_watchdog = getattr(
+                plugin.scheduler_service, "start_group_independent_watchdog", None
+            )
+            if callable(start_watchdog):
+                start_watchdog()
+        except Exception as e:
+            logger.warning(f"[主动消息] 早期挂载群聊独立计时器失败，交由后续重试喵: {e}")
+
         # 平台就绪则立即恢复定时任务，否则推迟到 AstrBot 加载完成。
         if self.are_platforms_available():
             logger.debug("[主动消息] 平台适配器已就绪，立即恢复定时任务喵。")
@@ -183,6 +195,11 @@ class LifecycleService:
 
             await plugin.scheduler_service.setup_group_independent_timers()
             logger.info("[主动消息] 群聊独立主动消息计时器初始化完成喵。")
+            start_watchdog = getattr(
+                plugin.scheduler_service, "start_group_independent_watchdog", None
+            )
+            if callable(start_watchdog):
+                start_watchdog()
 
             if not allow_retry:
                 plugin._startup_finalized = True
@@ -355,7 +372,12 @@ class LifecycleService:
         plugin.auto_trigger_timers.clear()
         logger.info(f"[主动消息] 已取消 {auto_trigger_count} 个自动触发计时器喵。")
 
-        # 取消所有群聊独立主动消息计时器。
+        # 先停止看门狗再取消所有群聊独立主动消息计时器，避免终止阶段被看门狗补建。
+        stop_watchdog = getattr(
+            plugin.scheduler_service, "stop_group_independent_watchdog", None
+        )
+        if callable(stop_watchdog):
+            stop_watchdog()
         independent_count = len(plugin.group_independent_timers)
         for session_id, timer in list(plugin.group_independent_timers.items()):
             try:
