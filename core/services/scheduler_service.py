@@ -26,6 +26,7 @@ from ..domain.domain_enums import TriggerSource
 from ..domain.group_independent import (
     INDEPENDENT_INTERVAL_KEY,
     INDEPENDENT_NEXT_TIME_KEY,
+    INDEPENDENT_RANGE_KEY,
     is_group_independent_enabled,
     resolve_independent_interval_minutes,
 )
@@ -63,6 +64,8 @@ class SchedulerService:
         self._timer_generations: dict[str, int] = {}
         # Web 端 finish/reset 会同时操作计时器与任务，按会话串行更安全。
         self._timer_locks: dict[str, asyncio.Lock] = {}
+        # 独立计时器看门狗：周期性补齐因异常或竞态缺失的计时器，保证启用即常活。
+        self._independent_watchdog_task: asyncio.Task | None = None
 
     # ------------------------------------------------------------------
     # 内部辅助：Web 控制台状态广播
@@ -1021,11 +1024,17 @@ class SchedulerService:
         payload = self.plugin.session_data.get(normalized)
         changed = False
         if isinstance(payload, dict):
-            changed = INDEPENDENT_NEXT_TIME_KEY in payload or (
-                INDEPENDENT_INTERVAL_KEY in payload
+            changed = any(
+                key in payload
+                for key in (
+                    INDEPENDENT_NEXT_TIME_KEY,
+                    INDEPENDENT_INTERVAL_KEY,
+                    INDEPENDENT_RANGE_KEY,
+                )
             )
             payload.pop(INDEPENDENT_NEXT_TIME_KEY, None)
             payload.pop(INDEPENDENT_INTERVAL_KEY, None)
+            payload.pop(INDEPENDENT_RANGE_KEY, None)
         if changed:
             try:
                 async with self.plugin.data_lock:
@@ -1091,14 +1100,17 @@ class SchedulerService:
             logger.error(f"[主动消息] 设置群聊独立计时器失败喵: {e}")
             return False
 
-        payload = plugin.session_data.setdefault(normalized, {})
-        if isinstance(payload, dict):
-            payload[INDEPENDENT_NEXT_TIME_KEY] = time.time() + interval
-            payload[INDEPENDENT_INTERVAL_KEY] = int(interval)
+        session_config_now = session_config
+        range_text = self._independent_range_text(session_config_now)
+        async with plugin.data_lock:
+            payload = plugin.session_data.setdefault(normalized, {})
+            if isinstance(payload, dict):
+                payload[INDEPENDENT_NEXT_TIME_KEY] = time.time() + interval
+                payload[INDEPENDENT_INTERVAL_KEY] = int(interval)
+                payload[INDEPENDENT_RANGE_KEY] = range_text
             # 立即落盘目标时刻：避免进程非正常退出后重启重新随机一个 12~36h 的倒计时。
             try:
-                async with plugin.data_lock:
-                    await plugin.storage_service.save_data()
+                await plugin.storage_service.save_data()
             except Exception as e:  # noqa: BLE001 - 落盘失败不影响内存计时器运行
                 logger.debug(f"[主动消息] 保存独立计时器目标时刻失败喵: {e}")
         logger.info(
@@ -1116,11 +1128,23 @@ class SchedulerService:
         low, high = self._independent_interval_bounds(session_config)
         return f"{low}:{high}"
 
+    @staticmethod
+    def _is_independent_handle_alive(timer: Any) -> bool:
+        """判断事件循环定时句柄是否仍有效（未被取消且未处于异常状态）。"""
+        if timer is None:
+            return False
+        try:
+            if bool(getattr(timer, "cancelled", lambda: False)()):
+                return False
+        except Exception:  # noqa: BLE001
+            pass
+        return True
+
     async def sync_group_independent_timer(self, session_id: str) -> str:
         """按单会话当前生效配置同步独立计时器，返回 created/rebuilt/cancelled/unchanged/disabled。
 
-        启用且尚无计时器时创建；已有计时器但随机区间配置改变时按新区间重排；
-        关闭功能时取消计时器并清除持久化字段。不改动正在运行的独立周期的最终重排。
+        启用且尚无存活计时器时创建（正在执行周期的除外，由周期收尾重排）；
+        已有计时器但随机区间配置改变时按新区间重排；关闭功能时取消计时器并清除持久化字段。
         """
         plugin = self.plugin
         normalized = plugin.session_service.normalize_session_id(session_id)
@@ -1135,29 +1159,41 @@ class SchedulerService:
         )
         async with self._session_timer_lock(normalized):
             if not enabled:
+                existed = normalized in plugin.group_independent_timers
                 await self.cancel_group_independent_timer(normalized)
-                return "cancelled"
+                return "cancelled" if existed else "unchanged"
             if normalized in self._independent_running():
                 return "unchanged"
             bounds_text = self._independent_range_text(session_config or {})
-            if normalized in plugin.group_independent_timers:
+            existing_timer = plugin.group_independent_timers.get(normalized)
+            if self._is_independent_handle_alive(existing_timer):
                 payload = plugin.session_data.get(normalized) or {}
-                stored_range = str(payload.get("_independent_range_cache") or "")
-                if stored_range and stored_range == bounds_text:
-                    return "unchanged"
-                if not stored_range:
-                    # 旧记录无区间缓存：用上次实际抽取间隔粗判区间变化，避免每次保存都重抽。
+                stored_range = str(payload.get(INDEPENDENT_RANGE_KEY) or "")
+                if stored_range:
+                    if stored_range == bounds_text:
+                        return "unchanged"
+                else:
+                    # 无区间记录的既有计时器：只要上次间隔仍落在新区间内就不打断倒计时。
                     last_interval = int(payload.get(INDEPENDENT_INTERVAL_KEY) or 0)
                     low, high = self._independent_interval_bounds(session_config or {})
                     if last_interval and low * 60 <= last_interval <= high * 60:
                         return "unchanged"
                 created = await self.reset_group_independent_timer(normalized)
                 return "rebuilt" if created else "disabled"
+            # 句柄不存在（周期刚结束断链、异常漏排或意外被取消）：立即补齐，优先沿用未到期的持久化目标时刻。
+            if existing_timer is not None:
+                plugin.group_independent_timers.pop(normalized, None)
             payload = plugin.session_data.get(normalized) or {}
             deadline = payload.get(INDEPENDENT_NEXT_TIME_KEY)
             delay = None
             if isinstance(deadline, (int, float)) and not isinstance(deadline, bool):
-                delay = max(int(deadline - time.time()), 1)
+                # 已保存的目标时刻在未来（或刚过期不久）时沿用原时刻，避免重启/巡检导致倒计时永远顺延；
+                # 已过期很久（超过 1 小时或超过最大区间）则重新随机取样。
+                now_ts = time.time()
+                _, high_min = self._independent_interval_bounds(session_config or {})
+                grace_seconds = max(high_min * 60, 3600)
+                if deadline > now_ts - grace_seconds:
+                    delay = max(int(deadline - now_ts), 1)
             created = await self.reset_group_independent_timer(
                 normalized, delay_seconds=delay
             )
@@ -1169,10 +1205,18 @@ class SchedulerService:
         defaults = plugin.config.get(SESSION_DEFAULTS_KEY, {})
         if not isinstance(defaults, dict):
             defaults = {}
-        # 候选集合合并会话列表、持久化数据与现存计时器，确保被移出列表但仍有覆写的群也能收敛。
+        # 候选集合合并会话列表、会话覆写、持久化数据、运行中集合与现存计时器。
         raw_candidates = list(defaults.get(SESSION_LIST_KEY, []) or [])
+        override_mgr = getattr(plugin, "session_override_manager", None)
+        list_overrides = getattr(override_mgr, "list_sessions", None)
+        if callable(list_overrides):
+            try:
+                raw_candidates.extend(list_overrides())
+            except Exception:  # noqa: BLE001
+                pass
         raw_candidates.extend(plugin.session_data.keys())
         raw_candidates.extend(plugin.group_independent_timers.keys())
+        raw_candidates.extend(self._independent_running())
         seen: set[str] = set()
         armed = 0
         cleaned = 0
@@ -1192,6 +1236,44 @@ class SchedulerService:
             logger.info(
                 f"[主动消息] 群聊独立主动消息计时器同步完成：新建/重排 {armed} 个，清理 {cleaned} 个喵。"
             )
+            await self._notify_web_console("group_independent_synced")
+
+    def start_group_independent_watchdog(self, interval_seconds: float = 30.0) -> None:
+        """启动独立计时器看门狗：周期性补齐缺失计时器并清理已禁用计时器。"""
+        task = self._independent_watchdog_task
+        if task is not None and not task.done():
+            return
+
+        async def _watch_loop() -> None:
+            interval = max(float(interval_seconds), 5.0)
+            logger.info(
+                f"[主动消息] 群聊独立主动消息看门狗已启动（每 {int(interval)} 秒巡检一次）喵。"
+            )
+            while not getattr(self.plugin, "_terminating", False):
+                try:
+                    await asyncio.sleep(interval)
+                    if getattr(self.plugin, "_terminating", False):
+                        break
+                    await self.setup_group_independent_timers()
+                except asyncio.CancelledError:
+                    raise
+                except Exception as e:  # noqa: BLE001 - 单次巡检失败不影响后续守护
+                    logger.warning(f"[主动消息] 独立计时器看门狗巡检异常喵: {e}")
+
+        try:
+            self._independent_watchdog_task = asyncio.create_task(
+                _watch_loop(), name="proactive_group_independent_watchdog"
+            )
+            self.plugin._track_task(self._independent_watchdog_task)
+        except RuntimeError:
+            self._independent_watchdog_task = None
+
+    def stop_group_independent_watchdog(self) -> None:
+        """停止独立计时器看门狗任务。"""
+        task = self._independent_watchdog_task
+        self._independent_watchdog_task = None
+        if task is not None and not task.done():
+            task.cancel()
 
     async def handle_group_independent_callback(
         self, session_id: str, timer_generation: int = 0
@@ -1372,12 +1454,8 @@ class SchedulerService:
                     str(schedule_conf.get("quiet_hours", "1-7")), plugin.timezone
                 )
             )
-            session_payload.pop(INDEPENDENT_NEXT_TIME_KEY, None)
-            session_payload.pop(INDEPENDENT_INTERVAL_KEY, None)
-            try:
-                await plugin.storage_service.save_data()
-            except Exception as e:  # noqa: BLE001
-                logger.debug(f"[主动消息] 保存独立计时器结束字段失败喵: {e}")
+            # 注意：这里保留上一次的 INDEPENDENT_NEXT_TIME_KEY / INTERVAL 字段，
+            # 周期执行期间若广播状态或意外中断，卡片与看门狗仍有据可依；新计时器建立后会覆盖。
 
         session_log = plugin.session_service.get_session_log_str(
             session_id, current_config

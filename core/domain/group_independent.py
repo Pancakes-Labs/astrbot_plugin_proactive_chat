@@ -21,6 +21,7 @@ DEFAULT_TEMPLATE_PROFILE = "group_independent"
 # 存放在 session_data 下的运行时键。
 INDEPENDENT_NEXT_TIME_KEY = "group_independent_next_time"
 INDEPENDENT_INTERVAL_KEY = "group_independent_interval_seconds"
+INDEPENDENT_RANGE_KEY = "group_independent_range"
 
 
 def _as_dict(value: Any) -> dict[str, Any]:
@@ -78,6 +79,7 @@ __all__ = [
     "DEFAULT_TEMPLATE_PROFILE",
     "INDEPENDENT_INTERVAL_KEY",
     "INDEPENDENT_NEXT_TIME_KEY",
+    "INDEPENDENT_RANGE_KEY",
     "get_group_independent_settings",
     "is_group_independent_enabled",
     "resolve_independent_interval_minutes",
