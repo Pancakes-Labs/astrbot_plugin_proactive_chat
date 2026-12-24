@@ -292,7 +292,7 @@ function StatusView({ onRefresh }) {
             {
                 key: 'group_independent',
                 title: '群聊独立主动消息',
-                description: '群聊独立计时器不受群聊活跃影响，按独立的随机间隔倒计时，到点后统一重置未回复计数与群聊沉默计时。',
+                description: '群聊独立计时器不受群聊活跃影响，按独立的随机间隔倒计时，到点直接触发独立消息轮次；成功送达后重置未回复计数与群聊沉默计时。',
                 emptyText: '当前没有正在进行的群聊独立主动消息计时器。',
                 cards: timerCards.filter((timer) => timer.timer_kind === 'group_independent'),
             },
@@ -740,7 +740,7 @@ function StatusView({ onRefresh }) {
                                     {`会话计时器可视化 (当前共 ${timerCards.length} 个计时器)`}
                                 </Typography>
                                 <Typography variant="body2" className="tasks-header-subtitle">
-                                    实时展示「群聊独立主动消息」「启动后静默检测」与「群聊沉默判定」的倒计时、进度和会话状态。此处卡片的倒计时结束后会进入任务管理页面
+                                    实时展示「群聊独立主动消息」「启动后静默检测」与「群聊沉默判定」的倒计时、进度和会话状态。独立计时器到期后直接触发主动消息，其余计时器到期后会进入任务管理页面
                                 </Typography>
                             </div>
                             <div className="status-timers-summary-pills" aria-hidden="true">

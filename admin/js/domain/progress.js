@@ -111,7 +111,7 @@
 
     // 计时窗口的来源配置：字段名严格对齐配置页，数值直接复用窗口秒数。
     // timerKind 区分三类计时器：group_silence / group_independent / auto_trigger。
-    function resolveTriggerSpec(timerKindOrIsGroup, windowSeconds) {
+    function resolveTriggerSpec(timerKindOrIsGroup, windowSeconds, timer) {
         const kind = typeof timerKindOrIsGroup === 'string'
             ? timerKindOrIsGroup
             : (timerKindOrIsGroup ? 'group_silence' : 'auto_trigger');
@@ -120,6 +120,15 @@
             group_independent: '独立主动消息随机区间',
             auto_trigger: '启动后静默检测窗口',
         };
+        if (kind === 'group_independent') {
+            const lowMin = Math.max(0, Number(timer && timer.group_independent_min_minutes) || 0);
+            const highMin = Math.max(0, Number(timer && timer.group_independent_max_minutes) || 0);
+            const formatMin = (m) => window.formatDuration(m * 60, { compact: true, maxUnits: 2 });
+            return {
+                configLabel: labels[kind],
+                configValue: lowMin > 0 && highMin > 0 ? `${formatMin(lowMin)} ～ ${formatMin(highMin)}` : '未配置',
+            };
+        }
         return {
             configLabel: labels[kind] || labels.auto_trigger,
             configValue: windowSeconds > 0
@@ -198,7 +207,7 @@
             session_name: timer.session_display_name || timer.session_name,
         });
 
-        const triggerSpec = resolveTriggerSpec(timer.timer_kind, windowSeconds);
+        const triggerSpec = resolveTriggerSpec(timer.timer_kind, windowSeconds, timer);
         const unansweredSpec = resolveUnansweredSpec(timer);
         const personaDisplay = window.resolvePersonaDisplay(timer.persona);
 
