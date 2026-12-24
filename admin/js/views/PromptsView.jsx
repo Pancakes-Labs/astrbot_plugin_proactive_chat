@@ -189,7 +189,8 @@ function PromptsView() {
     // 加载序号：首屏加载与多次广播可能并发，只有最新请求能写状态。
     const loadSeqRef = useRef(0);
 
-    const load = useCallback(async (silent) => {
+    const load = useCallback(async (silent, options) => {
+        const forceProfiles = Boolean(options && options.forceProfiles);
         loadSeqRef.current += 1;
         const seq = loadSeqRef.current;
         if (!silent) {
@@ -201,9 +202,9 @@ function PromptsView() {
             if (seq !== loadSeqRef.current) return;
             // 有未保存改动、或有一张还没提交的草稿时，不接受后台同步：
             // 否则用户刚填的内容会凭空消失。草稿不计入 dirty，
-            // 所以这里必须单独判一次 draftRef；配置组同理。
+            // 所以这里必须单独判一次 draftRef；配置组同理（取消编辑时强制回读服务端配置组）。
             const skipTemplates = silent && (dirtyRef.current || draftRef.current);
-            const skipProfiles = silent && profilesDirtyRef.current;
+            const skipProfiles = !forceProfiles && silent && profilesDirtyRef.current;
             if (skipTemplates && skipProfiles) return;
             // 沿用旧的页面内键：否则重新取数后 editingKey 指向已不存在的条目，
             // 正在编辑的模态会凭空消失（这是之前"展开态丢失"的根因）。
@@ -791,7 +792,7 @@ function PromptsView() {
     const closeProfilesDialog = () => {
         if (saving) return;
         if (profilesDirty && !window.confirm('频率配置组有未保存的修改，确定关闭吗？')) return;
-        if (profilesDirty) load(true);
+        if (profilesDirty) load(true, { forceProfiles: true });
         setProfilesOpen(false);
     };
 
