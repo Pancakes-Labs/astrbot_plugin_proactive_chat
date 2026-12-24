@@ -228,7 +228,9 @@ class CommandSupportService:
         # 群聊优先看沉默计时器与独立计时器，谁先到点报谁。
         if self.is_group_session(session_id):
             group_candidates: list[tuple[int, str]] = []
-            silence_remaining = self.timer_remaining(plugin.group_timers.get(session_id))
+            silence_remaining = self.timer_remaining(
+                plugin.group_timers.get(session_id)
+            )
             if silence_remaining is not None:
                 group_candidates.append((silence_remaining, "group_silence"))
             independent = getattr(plugin, "group_independent_timers", {}) or {}

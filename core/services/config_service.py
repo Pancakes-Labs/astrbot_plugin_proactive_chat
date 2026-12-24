@@ -83,6 +83,7 @@ class ConfigService:
 
                 independent = defaults.get(ck.GROUP_INDEPENDENT_SETTINGS_KEY, {})
                 if isinstance(independent, dict) and independent.get("enabled"):
+
                     def _safe_minutes(value: Any, fallback: int) -> int:
                         if isinstance(value, bool):
                             return fallback

@@ -1119,7 +1119,9 @@ class SchedulerService:
         )
         return True
 
-    def _independent_interval_bounds(self, session_config: dict[str, Any]) -> tuple[int, int]:
+    def _independent_interval_bounds(
+        self, session_config: dict[str, Any]
+    ) -> tuple[int, int]:
         """读取生效配置中的独立间隔区间（分钟）。"""
         return resolve_independent_interval_minutes(session_config)
 
@@ -1290,10 +1292,7 @@ class SchedulerService:
                 return
             if session_id not in plugin.group_independent_timers:
                 return
-            if (
-                session_id in running
-                or session_id in plugin.manual_trigger_sessions
-            ):
+            if session_id in running or session_id in plugin.manual_trigger_sessions:
                 # 已有普通手动/独立周期在跑：本轮回调放弃发送，重排下一轮独立倒计时。
                 plugin.group_independent_timers.pop(session_id, None)
                 defer_reschedule = True
@@ -1320,7 +1319,8 @@ class SchedulerService:
         # 期间若用户重新抽取或手动触发过，代次已变，尊重用户的新计时安排不覆盖。
         if (
             generation
-            and self._current_timer_generation(f"independent:{session_id}") != generation
+            and self._current_timer_generation(f"independent:{session_id}")
+            != generation
         ):
             return
         try:
@@ -1344,7 +1344,11 @@ class SchedulerService:
         running = self._independent_running()
         async with self._session_timer_lock(session_id):
             if self.is_session_trigger_in_progress(session_id):
-                return {"ok": False, "reason": "in_progress", "message": "该会话正在执行主动消息，请稍候"}
+                return {
+                    "ok": False,
+                    "reason": "in_progress",
+                    "message": "该会话正在执行主动消息，请稍候",
+                }
             async with plugin.data_lock:
                 self._cancel_group_independent_timer(session_id)
                 payload = plugin.session_data.get(session_id)
@@ -1363,7 +1367,8 @@ class SchedulerService:
         finally:
             running.discard(session_id)
             if (
-                self._current_timer_generation(f"independent:{session_id}") == generation
+                self._current_timer_generation(f"independent:{session_id}")
+                == generation
                 and session_id not in plugin.group_independent_timers
             ):
                 try:
@@ -1416,9 +1421,7 @@ class SchedulerService:
         await self._notify_web_console("group_independent_rescheduled")
         return {"ok": True, "message": "已重新抽取并安排下一轮独立主动消息倒计时"}
 
-    async def _run_group_independent_cycle(
-        self, session_id: str
-    ) -> dict[str, Any]:
+    async def _run_group_independent_cycle(self, session_id: str) -> dict[str, Any]:
         """执行一次独立主动消息生命周期：条件检查 -> 触发 -> 成功后重置计数与基础沉默计时。"""
         plugin = self.plugin
         if getattr(plugin, "_terminating", False):
@@ -1566,9 +1569,7 @@ class SchedulerService:
             session_config = plugin.config_service.get_session_config(session_id) or {}
             if self.is_muted(plugin.session_data.get(session_id)):
                 return
-            self.add_chat_job(
-                session_id, run_date, resample_preset=False
-            )
+            self.add_chat_job(session_id, run_date, resample_preset=False)
             fields = snapshot.get("fields") or {}
             if fields:
                 async with plugin.data_lock:
@@ -1655,7 +1656,9 @@ class SchedulerService:
 
             # 显式结束独立计时器：只重排下一轮独立倒计时，不登记普通任务也不终止独立链路。
             if kinds == ["group_independent"]:
-                created = await self.reset_group_independent_timer(normalized_session_id)
+                created = await self.reset_group_independent_timer(
+                    normalized_session_id
+                )
                 if not created:
                     return {"ok": False, "reason": "not_running"}
                 await self._notify_web_console("group_independent_rescheduled")
@@ -1819,7 +1822,9 @@ class SchedulerService:
 
         timer_kinds = {"group_silence", "auto_trigger", "group_independent"}
         ordinary_timer_kinds = ["group_silence", "auto_trigger"]
-        kinds = [timer_kind] if timer_kind in timer_kinds else list(ordinary_timer_kinds)
+        kinds = (
+            [timer_kind] if timer_kind in timer_kinds else list(ordinary_timer_kinds)
+        )
 
         async with self._session_timer_lock(normalized_session_id):
             reset_done = False

@@ -98,7 +98,9 @@ class LifecycleService:
             if callable(start_watchdog):
                 start_watchdog()
         except Exception as e:
-            logger.warning(f"[主动消息] 早期挂载群聊独立计时器失败，交由后续重试喵: {e}")
+            logger.warning(
+                f"[主动消息] 早期挂载群聊独立计时器失败，交由后续重试喵: {e}"
+            )
 
         # 平台就绪则立即恢复定时任务，否则推迟到 AstrBot 加载完成。
         if self.are_platforms_available():
