@@ -307,10 +307,11 @@ def build_candidate_pool(
 
 
 def normalize_weight_profiles(value: Any) -> list[dict[str, Any]]:
-    """归一化频率配置组列表，只保留结构合法的条目。"""
+    """归一化频率配置组列表，只保留结构合法的条目；重复 id 仅保留首次出现的配置组。"""
     if not isinstance(value, list):
         return []
     result: list[dict[str, Any]] = []
+    seen_ids: set[str] = set()
     for raw in value:
         if not isinstance(raw, dict):
             continue
@@ -318,6 +319,10 @@ def normalize_weight_profiles(value: Any) -> list[dict[str, Any]]:
         name = _as_text(raw.get(PROFILE_NAME_KEY))
         if not profile_id and not name:
             continue
+        resolved_id = profile_id or name
+        if resolved_id in seen_ids:
+            continue
+        seen_ids.add(resolved_id)
         weights_raw = raw.get(PROFILE_WEIGHTS_KEY)
         weights: dict[str, int] = {}
         if isinstance(weights_raw, dict):
@@ -331,7 +336,7 @@ def normalize_weight_profiles(value: Any) -> list[dict[str, Any]]:
                     continue
                 weights[template_id] = max(int(weight), 0)
         profile: dict[str, Any] = {
-            PROFILE_ID_KEY: profile_id or name,
+            PROFILE_ID_KEY: resolved_id,
             PROFILE_NAME_KEY: name or profile_id,
             PROFILE_DESCRIPTION_KEY: _as_text(
                 raw.get(PROFILE_DESCRIPTION_KEY) or raw.get("desc")
@@ -406,6 +411,11 @@ def resolve_active_profile_id(section: Any) -> str:
     return _as_text(settings.get(ACTIVE_WEIGHT_PROFILE_KEY))
 
 
+def resolve_effective_profile_id(section: Any, profile: Any = None) -> str:
+    """解析本轮实际生效的配置组 id：显式 profile 优先，否则取活动配置组。"""
+    return _as_text(profile) or resolve_active_profile_id(section)
+
+
 def resolve_candidate_pool(
     section: Any,
     *,
@@ -415,15 +425,16 @@ def resolve_candidate_pool(
     """构建应用频率配置组后的真实候选池。
 
     profile 显式给出时优先用它，否则读取 prompt_settings.active_weight_profile。
+    若配置组把全部可用候选权重都压为 0，则回退到未套配置组的原池，保证本轮有模板可选。
     """
     pool = build_candidate_pool(section, session_type=session_type)
-    profile_id = _as_text(profile) or resolve_active_profile_id(section)
+    profile_id = resolve_effective_profile_id(section, profile)
     if not profile_id:
         return pool
     weights = get_profile_weights(section, profile_id)
     if not weights:
         return pool
-    return apply_weight_profile(pool, weights)
+    return apply_weight_profile(pool, weights) or pool
 
 
 def template_digest(template: Any) -> str:
@@ -673,6 +684,7 @@ __all__ = [
     "pick_template",
     "pick_template_index",
     "resolve_active_profile_id",
+    "resolve_effective_profile_id",
     "resolve_active_prompt",
     "resolve_active_template",
     "resolve_candidate_pool",

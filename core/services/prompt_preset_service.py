@@ -21,13 +21,12 @@ from typing import Any
 from astrbot.api import logger
 
 from ..domain.prompt_templates import (
-    apply_weight_profile,
-    build_candidate_pool,
     filter_avoided_pool,
     get_avoid_repeat,
-    get_profile_weights,
     pick_template,
     resolve_active_template,
+    resolve_candidate_pool,
+    resolve_effective_profile_id,
     session_type_of,
     template_digest,
     template_fingerprint,
@@ -57,9 +56,9 @@ class PromptPresetService:
         return info if isinstance(info, dict) else None
 
     def _pool(self, session_id: str) -> list[dict[str, Any]]:
-        """构建该会话本轮真实可抽取的候选池（含 scope 过滤）。"""
+        """构建该会话本轮真实可抽取的候选池（含 scope 与活动频率配置组过滤）。"""
         session_config = self.plugin.config_service.get_session_config(session_id) or {}
-        return build_candidate_pool(
+        return resolve_candidate_pool(
             session_config, session_type=session_type_of(session_config)
         )
 
@@ -232,15 +231,21 @@ class PromptPresetService:
             # 会话数据尚未建立：此刻无处存放，交给生成时现场抽样。
             return None
 
+        session_config = self.plugin.config_service.get_session_config(session_id) or {}
+        effective_profile = resolve_effective_profile_id(session_config, profile)
         round_token = self._round_token(scheduled_at)
         if not force:
             preset = self.peek(session_id)
-            if preset and self._preset_in_round(preset, round_token):
+            preset_profile = str(preset.get("profile") or "") if preset else ""
+            if (
+                preset
+                and self._preset_in_round(preset, round_token)
+                and preset_profile == effective_profile
+            ):
                 template = self._resolve_preset_template(session_id, preset)
                 if template is not None:
                     return template
 
-        session_config = self.plugin.config_service.get_session_config(session_id) or {}
         session_type = session_type_of(session_config)
         avoid = self.avoid_for_session(session_id, session_config)
         template = resolve_active_template(
@@ -252,17 +257,13 @@ class PromptPresetService:
         )
         blocked = {str(item) for item in extra_avoid or [] if item}
         if template is not None and blocked & {template_fingerprint(template)}:
-            # 先排除被禁用的候选，再套用近期回避规则，最后抽样。
-            base_pool = build_candidate_pool(session_config, session_type=session_type)
+            # 先按当前配置组构建候选池并排除被禁用的候选，再套用近期回避规则抽样。
+            base_pool = resolve_candidate_pool(
+                session_config, session_type=session_type, profile=profile
+            )
             pool = [
                 item for item in base_pool if template_fingerprint(item) not in blocked
-            ]
-            if profile:
-                weights = get_profile_weights(session_config, profile)
-                if weights:
-                    adjusted = apply_weight_profile(pool, weights)
-                    # 配置组把所有候选压到 0 时回落到未套用配置组的池，避免本轮无模板。
-                    pool = adjusted or pool
+            ] or base_pool
             pool = filter_avoided_pool(pool, avoid)
             template = pick_template(pool, weighted=True, rng=random.Random())
         if template is None:
@@ -278,6 +279,7 @@ class PromptPresetService:
             return None
 
         payload[PROMPT_PRESET_KEY] = {
+            "profile": effective_profile,
             "id": str(template.get("id") or ""),
             # id 可能为空或重复：额外存指纹与正文摘要，
             # 保证生成时能定位到真正被抽中的那一条。
@@ -345,7 +347,16 @@ class PromptPresetService:
             logger.debug("[主动消息] 预选模板属于上一轮排期，已作废喵。")
             return None, False
         template = self._resolve_preset_template(session_id, preset)
+        session_config = self.plugin.config_service.get_session_config(session_id) or {}
+        effective_profile = resolve_effective_profile_id(session_config)
+        profile_mismatch = (
+            template is not None
+            and str(preset.get("profile") or "") != effective_profile
+        )
         self.clear(session_id)
+        if template is not None and profile_mismatch:
+            logger.info("[主动消息] 活动频率配置组已变更，原预选作废并现场重抽喵。")
+            return None, False
         if template is None:
             logger.info(
                 "[主动消息] 预选提示词模板已不可用（可能被删除、停用或改了适用范围），"

@@ -603,8 +603,27 @@ def apply_preset_templates(container: dict[str, Any]) -> bool:
         container[ck.PROMPT_SETTINGS_KEY] = settings
 
     settings["templates"] = copy.deepcopy(FRESH_DEFAULT_TEMPLATES)
-    # 频率配置组与模板同为出厂体验，随版本一起整组刷新。
-    settings[ck.WEIGHT_PROFILES_KEY] = copy.deepcopy(FRESH_DEFAULT_WEIGHT_PROFILES)
+    # 频率配置组只补齐缺失的内置项：用户已改过的权重或自建配置组不因预设升级被覆盖。
+    existing_profiles = settings.get(ck.WEIGHT_PROFILES_KEY)
+    existing_list = existing_profiles if isinstance(existing_profiles, list) else []
+    existing_by_id = {
+        str(item.get("id")): item
+        for item in existing_list
+        if isinstance(item, dict) and item.get("id")
+    }
+    merged_profiles: list[dict[str, Any]] = []
+    built_in_ids: set[str] = set()
+    for default_profile in FRESH_DEFAULT_WEIGHT_PROFILES:
+        profile_id = default_profile["id"]
+        built_in_ids.add(profile_id)
+        merged_profiles.append(
+            copy.deepcopy(existing_by_id.get(profile_id) or default_profile)
+        )
+    for item in existing_list:
+        item_id = str(item.get("id") or "") if isinstance(item, dict) else ""
+        if item_id and item_id not in built_in_ids:
+            merged_profiles.append(copy.deepcopy(item))
+    settings[ck.WEIGHT_PROFILES_KEY] = merged_profiles
     settings[PRESET_REVISION_KEY] = PRESET_REVISION
     return True
 
