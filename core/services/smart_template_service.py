@@ -170,7 +170,12 @@ class SmartTemplateService:
         )
         platform_lines = self._extract_platform_message_lines(temp_blocks)
         if platform_lines:
-            return "\n".join(platform_lines[-HISTORY_MAX_LINES:])
+            return "\n".join(
+                line[:HISTORY_LINE_MAX_CHARS] + "…"
+                if len(line) > HISTORY_LINE_MAX_CHARS
+                else line
+                for line in platform_lines[-HISTORY_MAX_LINES:]
+            )
 
         lines: list[str] = []
         history = getattr(ctx, "history", []) or []
