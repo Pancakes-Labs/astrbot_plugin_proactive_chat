@@ -312,10 +312,8 @@ class StateBuilder:
                 timer is None and normalized_session_id in running_independent
             )
             if timer is None:
-                timer_meta = {
-                    "remaining_seconds": window_seconds,
-                    "target_time": now + window_seconds,
-                }
+                # 执行期尚未建立下一轮句柄，不展示虚假倒计时，仅保留运行态说明。
+                timer_meta = {"remaining_seconds": None, "target_time": None}
             else:
                 timer_meta = self.safe_timer_meta(timer, now)
             remaining_seconds = timer_meta["remaining_seconds"]
@@ -356,7 +354,11 @@ class StateBuilder:
                     "timer_kind": "group_independent",
                     "title": "群聊独立主动消息",
                     "independent_phase": "generating" if is_generating else "countdown",
-                    "status": "running" if remaining_seconds is not None else "unknown",
+                    "status": (
+                        "running"
+                        if (remaining_seconds is not None or is_generating)
+                        else "unknown"
+                    ),
                     "remaining_seconds": remaining_seconds,
                     "target_time": target_time,
                     "started_at": started_at,
