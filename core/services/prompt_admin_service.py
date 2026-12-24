@@ -538,6 +538,8 @@ class PromptAdminService:
             1, min(int(rounds or SIMULATE_DEFAULT_ROUNDS), SIMULATE_MAX_ROUNDS)
         )
         settings, _ = self._resolve_settings(draft_templates)
+        # 深拷贝后再写入草稿配置组，防止未传 draft_templates 时原地污染运行中的提示词配置。
+        settings = copy.deepcopy(settings)
         if isinstance(draft_profiles, list):
             settings[WEIGHT_PROFILES_KEY] = normalize_weight_profiles(draft_profiles)
         if active_profile is not None:

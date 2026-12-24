@@ -309,10 +309,11 @@
         // 概率与光谱按活动配置组调整权重（压空的池与运行期一致回退原池），不改写真实模板数据。
         const applyOverrides = (pool) => {
             if (!overrides || !Object.keys(overrides).length) return pool;
+            const hasOverride = (item) => Object.prototype.hasOwnProperty.call(overrides, item.id);
             const adjusted = pool
-                .filter((item) => !(Number(overrides[item.id] ?? 1) <= 0 && item.id in overrides))
+                .filter((item) => !(hasOverride(item) && Number(overrides[item.id] || 0) <= 0))
                 .map((item) => (
-                    item.id in overrides ? { ...item, weight: Math.max(0, Number(overrides[item.id]) || 0) } : item
+                    hasOverride(item) ? { ...item, weight: Math.max(0, Number(overrides[item.id]) || 0) } : item
                 ));
             return adjusted.length ? adjusted : pool;
         };
