@@ -1188,9 +1188,15 @@ class SchedulerService:
             payload = plugin.session_data.get(normalized) or {}
             deadline = payload.get(INDEPENDENT_NEXT_TIME_KEY)
             delay = None
-            if isinstance(deadline, (int, float)) and not isinstance(deadline, bool):
-                # 已保存的目标时刻在未来（或刚过期不久）时沿用原时刻，避免重启/巡检导致倒计时永远顺延；
-                # 已过期很久（超过 1 小时或超过最大区间）则重新随机取样。
+            stored_range = str(payload.get(INDEPENDENT_RANGE_KEY) or "")
+            current_range = self._independent_range_text(session_config or {})
+            if (
+                isinstance(deadline, (int, float))
+                and not isinstance(deadline, bool)
+                and (not stored_range or stored_range == current_range)
+            ):
+                # 仅当保存时的区间与当前配置一致（或未记录区间）时沿用目标时刻；
+                # 区间已被调小时按新区间重新抽样，避免旧的长倒计时残留。
                 now_ts = time.time()
                 _, high_min = self._independent_interval_bounds(session_config or {})
                 grace_seconds = max(high_min * 60, 3600)
@@ -1342,40 +1348,50 @@ class SchedulerService:
         plugin = self.plugin
         session_id = plugin.session_service.normalize_session_id(session_id)
         running = self._independent_running()
-        async with self._session_timer_lock(session_id):
-            if self.is_session_trigger_in_progress(session_id):
-                return {
-                    "ok": False,
-                    "reason": "in_progress",
-                    "message": "该会话正在执行主动消息，请稍候",
-                }
-            async with plugin.data_lock:
+        delay_override: int | None = None
+        acquired = False
+        generation = self._current_timer_generation(f"independent:{session_id}")
+        result: dict[str, Any] = {"status": "failed", "reason": "unknown"}
+        try:
+            async with self._session_timer_lock(session_id):
+                # 占用检查与登记放在无任何 await 的同一同步步中完成，杜绝与普通手动指令的 TOCTOU 窗口。
+                if self.is_session_trigger_in_progress(session_id):
+                    return {
+                        "ok": False,
+                        "reason": "in_progress",
+                        "message": "该会话正在执行主动消息，请稍候",
+                    }
                 self._cancel_group_independent_timer(session_id)
+                generation = self._current_timer_generation(f"independent:{session_id}")
+                running.add(session_id)
+                acquired = True
+            # 持久化字段的清理放到占用登记之后，期间普通手动指令已会被 running 拦截。
+            async with plugin.data_lock:
                 payload = plugin.session_data.get(session_id)
                 if isinstance(payload, dict):
                     payload.pop(INDEPENDENT_NEXT_TIME_KEY, None)
                     payload.pop(INDEPENDENT_INTERVAL_KEY, None)
-            running.add(session_id)
-
-        generation = self._current_timer_generation(f"independent:{session_id}")
-        result: dict[str, Any] = {"status": "failed", "reason": "unknown"}
-        try:
             result = await self._run_group_independent_cycle(session_id)
         except Exception as e:  # noqa: BLE001 - 保证计时器重排与占用释放
             logger.error(f"[主动消息] 手动触发群聊独立主动消息异常喵: {e}")
             result = {"status": "failed", "reason": str(e)}
         finally:
-            running.discard(session_id)
-            if (
-                self._current_timer_generation(f"independent:{session_id}")
-                == generation
-                and session_id not in plugin.group_independent_timers
-            ):
-                try:
-                    await self.reset_group_independent_timer(session_id)
-                except Exception as e:  # noqa: BLE001
-                    logger.warning(f"[主动消息] 手动独立触发后重排倒计时失败喵: {e}")
-            await self._notify_web_console("group_independent_finished")
+            if acquired:
+                running.discard(session_id)
+                if (
+                    self._current_timer_generation(f"independent:{session_id}")
+                    == generation
+                    and session_id not in plugin.group_independent_timers
+                ):
+                    try:
+                        if result.get("status") == "deferred":
+                            delay_override = int(result.get("delay_seconds") or 0) or None
+                        await self.reset_group_independent_timer(
+                            session_id, delay_seconds=delay_override
+                        )
+                    except Exception as e:  # noqa: BLE001
+                        logger.warning(f"[主动消息] 手动独立触发后重排倒计时失败喵: {e}")
+                await self._notify_web_console("group_independent_finished")
 
         status = str(result.get("status") or "")
         if status == "sent":
@@ -1545,6 +1561,7 @@ class SchedulerService:
                 "last_schedule_min_interval_seconds",
                 "last_schedule_max_interval_seconds",
                 "last_schedule_random_interval_seconds",
+                "prompt_preset",
             ):
                 if key in payload:
                     schedule_fields[key] = payload[key]
@@ -1567,6 +1584,9 @@ class SchedulerService:
             if run_date.timestamp() <= time.time():
                 return
             session_config = plugin.config_service.get_session_config(session_id) or {}
+            # 生成期间若管理员关闭了会话或删除了配置，不得恢复已被撤销的普通任务。
+            if not session_config or not session_config.get(ENABLED_KEY, False):
+                return
             if self.is_muted(plugin.session_data.get(session_id)):
                 return
             self.add_chat_job(session_id, run_date, resample_preset=False)
@@ -1575,8 +1595,7 @@ class SchedulerService:
                 async with plugin.data_lock:
                     payload = plugin.session_data.setdefault(session_id, {})
                     for key, value in fields.items():
-                        if key not in payload:
-                            payload[key] = value
+                        payload[key] = value
                     try:
                         await plugin.storage_service.save_data()
                     except Exception:  # noqa: BLE001
