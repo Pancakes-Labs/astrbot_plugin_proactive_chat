@@ -51,7 +51,7 @@ function StatusTimerCard({ timer, displayTimezone, nowMs, snapshotAtMs, snapshot
                 badges={(
                     <React.Fragment>
                         <span className={`tcard-badge ${meta.accentClass}`}>{meta.kindBadgeLabel}</span>
-                        <span className={`task-status-pill is-${meta.status}`}>{meta.statusLabel}</span>
+                        <span className={`task-status-pill is-${meta.status}`}>{timer.independent_phase === 'generating' ? '生成投递中' : meta.statusLabel}</span>
                     </React.Fragment>
                 )}
             />
@@ -61,7 +61,7 @@ function StatusTimerCard({ timer, displayTimezone, nowMs, snapshotAtMs, snapshot
                 status={meta.status}
                 kicker={meta.heroLabel}
                 tokens={meta.countdownTokens}
-                emptyText={meta.statusLabel}
+                emptyText={timer.independent_phase === 'generating' ? '本轮正在执行' : meta.statusLabel}
                 ringTitle={`${meta.progressLabel}，已等待 ${meta.elapsedText}`}
                 foot={(
                     <React.Fragment>
