@@ -523,14 +523,7 @@ class PluginCommandService:
                 except Exception:
                     pass
 
-        independent_timer = (getattr(plugin, "group_independent_timers", {}) or {}).pop(
-            session_id, None
-        )
-        if independent_timer is not None:
-            try:
-                independent_timer.cancel()
-            except Exception:
-                pass
+        await plugin.scheduler_service.cancel_group_independent_timer(session_id)
 
         async with plugin.data_lock:
             payload = plugin.session_data.get(session_id)

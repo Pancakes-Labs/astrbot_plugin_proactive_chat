@@ -279,7 +279,19 @@ class StateBuilder:
             resolve_independent_interval_minutes,
         )
 
-        for session_id, timer in list(plugin.group_independent_timers.items()):
+        running_independent = set(
+            getattr(plugin, "independent_running_sessions", None) or ()
+        )
+        timer_entries: dict[str, Any] = {
+            str(sid): t
+            for sid, t in list(plugin.group_independent_timers.items())
+            if t is not None
+        }
+        # 正在执行独立周期的会话若句柄已摘除，仍保留卡片展示「正在触发本轮」，避免卡片闪没。
+        for running_sid in running_independent:
+            timer_entries.setdefault(str(running_sid), None)
+
+        for session_id, timer in timer_entries.items():
             normalized_session_id = plugin.session_service.normalize_session_id(
                 str(session_id)
             )
@@ -296,7 +308,16 @@ class StateBuilder:
                 session_data.get(INDEPENDENT_INTERVAL_KEY)
                 or (low_minutes + high_minutes) * 60 // 2
             )
-            timer_meta = self.safe_timer_meta(timer, now)
+            is_generating = (
+                timer is None and normalized_session_id in running_independent
+            )
+            if timer is None:
+                timer_meta = {
+                    "remaining_seconds": window_seconds,
+                    "target_time": now + window_seconds,
+                }
+            else:
+                timer_meta = self.safe_timer_meta(timer, now)
             remaining_seconds = timer_meta["remaining_seconds"]
             target_time = timer_meta["target_time"]
             started_at = (
@@ -334,6 +355,7 @@ class StateBuilder:
                     ),
                     "timer_kind": "group_independent",
                     "title": "群聊独立主动消息",
+                    "independent_phase": "generating" if is_generating else "countdown",
                     "status": "running" if remaining_seconds is not None else "unknown",
                     "remaining_seconds": remaining_seconds,
                     "target_time": target_time,

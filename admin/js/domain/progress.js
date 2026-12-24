@@ -236,12 +236,16 @@
             countdownTokens: hasLiveRemaining && remainingSeconds > 0
                 ? splitDurationTokens(remainingSeconds, 3)
                 : [],
-            heroLabel: hasLiveRemaining && remainingSeconds > 0
-                ? (isGroupIndependent
-                    ? '距离下一次独立主动消息触发还有'
-                    : '距离创建待执行的主动消息任务还有')
-                : '当前计时状态',
-            targetFootLabel: isGroupIndependent ? '预计触发时间：' : '预计创建时间：',
+            heroLabel: isGroupIndependent && timer.independent_phase === 'generating'
+                ? '正在生成并投递本轮独立主动消息'
+                : (hasLiveRemaining && remainingSeconds > 0
+                    ? (isGroupIndependent
+                        ? '距离下一次独立主动消息触发还有'
+                        : '距离创建待执行的主动消息任务还有')
+                    : '当前计时状态'),
+            targetFootLabel: isGroupIndependent
+                ? (timer.independent_phase === 'generating' ? '完成后重排触发时间：' : '预计触发时间：')
+                : '预计创建时间：',
             progressLabel: `已等待 ${progressPercent}%`,
             elapsedSeconds: elapsedSeconds,
             elapsedText: window.formatDuration(elapsedSeconds, { compact: true, maxUnits: 3 }),
