@@ -374,7 +374,13 @@ class PluginCommandService:
             (started, message)。started 为 False 时 message 是拒绝原因。
         """
         plugin = self.plugin
-        if session_id in plugin.manual_trigger_sessions:
+        scheduler_service = getattr(plugin, "scheduler_service", None)
+        in_progress = (
+            scheduler_service.is_session_trigger_in_progress(session_id)
+            if scheduler_service is not None
+            else session_id in plugin.manual_trigger_sessions
+        )
+        if in_progress:
             return False, "该会话正在发送中，请等待发送完成。"
 
         disabled_reason = self._session_disabled_reason(session_id)

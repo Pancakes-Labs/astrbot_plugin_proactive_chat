@@ -225,21 +225,20 @@ class CommandSupportService:
         """
         plugin = self.plugin
 
-        # 群聊优先看沉默计时器：它决定本轮的话题窗口。
+        # 群聊优先看沉默计时器与独立计时器，谁先到点报谁。
         if self.is_group_session(session_id):
-            remaining = self.timer_remaining(plugin.group_timers.get(session_id))
-            if remaining is not None:
-                return {
-                    "kind": "group_silence",
-                    "remaining": remaining,
-                    "target_time": time.time() + remaining,
-                }
-            # 独立主动消息计时器同样属于群聊会话的待触发来源。
+            group_candidates: list[tuple[int, str]] = []
+            silence_remaining = self.timer_remaining(plugin.group_timers.get(session_id))
+            if silence_remaining is not None:
+                group_candidates.append((silence_remaining, "group_silence"))
             independent = getattr(plugin, "group_independent_timers", {}) or {}
-            remaining = self.timer_remaining(independent.get(session_id))
-            if remaining is not None:
+            independent_remaining = self.timer_remaining(independent.get(session_id))
+            if independent_remaining is not None:
+                group_candidates.append((independent_remaining, "group_independent"))
+            if group_candidates:
+                remaining, kind = min(group_candidates, key=lambda item: item[0])
                 return {
-                    "kind": "group_independent",
+                    "kind": kind,
                     "remaining": remaining,
                     "target_time": time.time() + remaining,
                 }
