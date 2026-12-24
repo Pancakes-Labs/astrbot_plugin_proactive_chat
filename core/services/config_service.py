@@ -83,11 +83,19 @@ class ConfigService:
 
                 independent = defaults.get(ck.GROUP_INDEPENDENT_SETTINGS_KEY, {})
                 if isinstance(independent, dict) and independent.get("enabled"):
-                    min_interval = int(
-                        independent.get("min_interval_minutes", 720) or 720
+                    def _safe_minutes(value: Any, fallback: int) -> int:
+                        if isinstance(value, bool):
+                            return fallback
+                        try:
+                            return int(value)
+                        except (TypeError, ValueError):
+                            return fallback
+
+                    min_interval = _safe_minutes(
+                        independent.get("min_interval_minutes"), 720
                     )
-                    max_interval = int(
-                        independent.get("max_interval_minutes", 2160) or 2160
+                    max_interval = _safe_minutes(
+                        independent.get("max_interval_minutes"), 2160
                     )
                     if min_interval <= 0 or max_interval <= 0:
                         logger.warning(
