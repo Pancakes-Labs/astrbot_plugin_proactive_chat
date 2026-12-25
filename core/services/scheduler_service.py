@@ -1385,12 +1385,16 @@ class SchedulerService:
                 ):
                     try:
                         if result.get("status") == "deferred":
-                            delay_override = int(result.get("delay_seconds") or 0) or None
+                            delay_override = (
+                                int(result.get("delay_seconds") or 0) or None
+                            )
                         await self.reset_group_independent_timer(
                             session_id, delay_seconds=delay_override
                         )
                     except Exception as e:  # noqa: BLE001
-                        logger.warning(f"[主动消息] 手动独立触发后重排倒计时失败喵: {e}")
+                        logger.warning(
+                            f"[主动消息] 手动独立触发后重排倒计时失败喵: {e}"
+                        )
                 await self._notify_web_console("group_independent_finished")
 
         status = str(result.get("status") or "")
