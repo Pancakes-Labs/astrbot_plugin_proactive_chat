@@ -10,7 +10,7 @@ from typing import Any
 
 from astrbot.api import logger
 
-from ..domain.domain_enums import HookPoint, StageResult
+from ..domain.domain_enums import HookPoint, StageResult, TriggerSource
 from ..pipeline.stage_protocol import BaseStage
 
 
@@ -36,9 +36,14 @@ class ReviewStage(BaseStage):
         }
         start_state = ctx.start_state or {}
 
-        has_new_message = current_state["last_message_time"] > start_state.get(
-            "last_message_time", 0
-        ) or current_state["unanswered_count"] < start_state.get("unanswered_count", 0)
+        # 群聊独立主动消息本就是在活跃群聊里插话：生成期间有新消息属正常现象，
+        # 若按常规丢弃，独立计时器几乎永远不会发出内容。
+        skip_new_message_check = ctx.trigger is TriggerSource.GROUP_INDEPENDENT
+        has_new_message = not skip_new_message_check and (
+            current_state["last_message_time"] > start_state.get("last_message_time", 0)
+            or current_state["unanswered_count"]
+            < start_state.get("unanswered_count", 0)
+        )
         if has_new_message:
             logger.info(
                 "[主动消息] 检测到用户在LLM生成期间发送了新消息，丢弃本次主动消息喵。"

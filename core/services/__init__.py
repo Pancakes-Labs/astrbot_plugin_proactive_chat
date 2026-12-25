@@ -14,6 +14,7 @@ from .prompt_preset_service import PromptPresetService
 from .scheduler_service import SchedulerService
 from .sender_service import SenderService
 from .session_service import SessionService
+from .smart_template_service import SmartTemplateService
 from .storage_service import StorageService
 
 __all__ = [
@@ -27,5 +28,6 @@ __all__ = [
     "SchedulerService",
     "SenderService",
     "SessionService",
+    "SmartTemplateService",
     "StorageService",
 ]

@@ -105,14 +105,11 @@ class StateBuilder:
     # 计时器卡片
     # ------------------------------------------------------------------
     def collect_timer_cards(self, now: float) -> dict[str, list[dict[str, Any]]]:
-        """收集自动触发与群聊沉默两类计时器卡片。
-
-        群聊会话由沉默计时器驱动；若同一会话同时存在自动触发计时器，
-        则以群聊卡片为准去重，避免重复展示。
-        """
+        """收集自动触发、群聊沉默与群聊独立主动消息三类计时器卡片。"""
         plugin = self.plugin
         auto_cards: list[dict[str, Any]] = []
         group_cards: list[dict[str, Any]] = []
+        independent_cards: list[dict[str, Any]] = []
         # 记录已有群聊沉默计时器的会话，稍后据此过滤自动触发卡片。
         active_group_sessions = {
             str(session_id) for session_id in plugin.group_timers.keys()
@@ -276,9 +273,115 @@ class StateBuilder:
                 item["session_id"],
             )
         )
+        # 群聊独立主动消息计时器卡片（不受群聊活跃影响）。
+        from ..domain.group_independent import (
+            INDEPENDENT_INTERVAL_KEY,
+            resolve_independent_interval_minutes,
+        )
+
+        running_independent = set(
+            getattr(plugin, "independent_running_sessions", None) or ()
+        )
+        timer_entries: dict[str, Any] = {
+            str(sid): t
+            for sid, t in list(plugin.group_independent_timers.items())
+            if t is not None
+        }
+        # 正在执行独立周期的会话若句柄已摘除，仍保留卡片展示「正在触发本轮」，避免卡片闪没。
+        for running_sid in running_independent:
+            timer_entries.setdefault(str(running_sid), None)
+
+        for session_id, timer in timer_entries.items():
+            normalized_session_id = plugin.session_service.normalize_session_id(
+                str(session_id)
+            )
+            session_config = (
+                plugin.config_service.get_session_config(normalized_session_id) or {}
+            )
+            session_data = plugin.session_data.get(normalized_session_id, {})
+            schedule_settings = session_config.get(SCHEDULE_SETTINGS_KEY, {})
+            context_settings = session_config.get(CONTEXT_SETTINGS_KEY, {})
+            low_minutes, high_minutes = resolve_independent_interval_minutes(
+                session_config
+            )
+            window_seconds = int(
+                session_data.get(INDEPENDENT_INTERVAL_KEY)
+                or (low_minutes + high_minutes) * 60 // 2
+            )
+            is_generating = (
+                timer is None and normalized_session_id in running_independent
+            )
+            if timer is None:
+                # 执行期尚未建立下一轮句柄，不展示虚假倒计时，仅保留运行态说明。
+                timer_meta = {"remaining_seconds": None, "target_time": None}
+            else:
+                timer_meta = self.safe_timer_meta(timer, now)
+            remaining_seconds = timer_meta["remaining_seconds"]
+            target_time = timer_meta["target_time"]
+            started_at = (
+                now - max(0, window_seconds - (remaining_seconds or 0))
+                if remaining_seconds is not None
+                else None
+            )
+            progress_percent = 0
+            if window_seconds > 0 and remaining_seconds is not None:
+                consumed = max(0, window_seconds - remaining_seconds)
+                progress_percent = max(
+                    0, min(100, round((consumed / window_seconds) * 100))
+                )
+            independent_cards.append(
+                {
+                    "session_id": normalized_session_id,
+                    "session_name": plugin.session_service.get_session_name(
+                        normalized_session_id, session_config
+                    ),
+                    "session_display_name": plugin.session_service.get_session_display_name(
+                        normalized_session_id, session_config
+                    ),
+                    "session_category": self.detect_session_category(
+                        normalized_session_id
+                    ),
+                    "source_mode": context_settings.get(
+                        "source_mode", "platform_message_history"
+                    ),
+                    "max_unanswered_times": schedule_settings.get(
+                        "max_unanswered_times", 0
+                    ),
+                    "quiet_hours": schedule_settings.get("quiet_hours", ""),
+                    "quiet_hours_enabled": bool(
+                        schedule_settings.get("quiet_hours_enabled", True)
+                    ),
+                    "timer_kind": "group_independent",
+                    "title": "群聊独立主动消息",
+                    "independent_phase": "generating" if is_generating else "countdown",
+                    "status": (
+                        "running"
+                        if (remaining_seconds is not None or is_generating)
+                        else "unknown"
+                    ),
+                    "remaining_seconds": remaining_seconds,
+                    "target_time": target_time,
+                    "started_at": started_at,
+                    "window_seconds": window_seconds,
+                    "progress_percent": progress_percent,
+                    "unanswered_count": session_data.get("unanswered_count", 0),
+                    "group_independent_min_minutes": low_minutes,
+                    "group_independent_max_minutes": high_minutes,
+                    "group_independent_interval_minutes": max(window_seconds // 60, 1),
+                }
+            )
+
+        independent_cards.sort(
+            key=lambda item: (
+                item.get("remaining_seconds") is None,
+                item.get("remaining_seconds") or 0,
+                item["session_id"],
+            )
+        )
         return {
             "auto_trigger_cards": auto_cards,
             "group_timer_cards": group_cards,
+            "group_independent_cards": independent_cards,
         }
 
     # ------------------------------------------------------------------
@@ -392,6 +495,7 @@ class StateBuilder:
         persona_map = await self.build_persona_map(
             [card["session_id"] for card in timer_cards["auto_trigger_cards"]]
             + [card["session_id"] for card in timer_cards["group_timer_cards"]]
+            + [card["session_id"] for card in timer_cards["group_independent_cards"]]
         )
 
         return {
@@ -414,9 +518,13 @@ class StateBuilder:
             "sessions_count": len(plugin.session_data),
             "auto_trigger_timers": len(plugin.auto_trigger_timers),
             "group_timers": len(plugin.group_timers),
+            "group_independent_timers": len(
+                getattr(plugin, "group_independent_timers", {}) or {}
+            ),
             "jobs_count": len(plugin.scheduler.get_jobs()) if plugin.scheduler else 0,
             "timer_cards_total": len(timer_cards["auto_trigger_cards"])
-            + len(timer_cards["group_timer_cards"]),
+            + len(timer_cards["group_timer_cards"])
+            + len(timer_cards["group_independent_cards"]),
             # 把人格信息挂到每张卡片上，前端无需再逐会话请求。
             "auto_trigger_cards": [
                 {**card, "persona": persona_map.get(card["session_id"], {})}
@@ -425,6 +533,10 @@ class StateBuilder:
             "group_timer_cards": [
                 {**card, "persona": persona_map.get(card["session_id"], {})}
                 for card in timer_cards["group_timer_cards"]
+            ],
+            "group_independent_cards": [
+                {**card, "persona": persona_map.get(card["session_id"], {})}
+                for card in timer_cards["group_independent_cards"]
             ],
             "ws_connections": self._connection_counter(),
             # 时间戳用于前端判断数据新鲜度或手动刷新完成时间。

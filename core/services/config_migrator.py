@@ -22,6 +22,7 @@ from ..domain import config_keys as ck
 from ..domain.prompt_presets import (
     PRESET_REVISION,
     PRESET_REVISION_KEY,
+    build_default_weight_profiles,
     build_preset_templates,
 )
 from ..domain.prompt_templates import (
@@ -561,6 +562,8 @@ def _is_legacy_present(friend: Any, group: Any) -> bool:
 # 出厂模板由 prompt_presets 统一维护，这里只做别名导出：
 # schema 的 default、迁移器与前端预设预览必须共用同一份内容，否则必然漂移。
 FRESH_DEFAULT_TEMPLATES: list[dict[str, Any]] = build_preset_templates()
+# 出厂频率配置组：与 schema 的 default 保持逐字一致。
+FRESH_DEFAULT_WEIGHT_PROFILES: list[dict[str, Any]] = build_default_weight_profiles()
 
 
 def needs_preset_refresh(container: dict[str, Any]) -> bool:
@@ -600,6 +603,27 @@ def apply_preset_templates(container: dict[str, Any]) -> bool:
         container[ck.PROMPT_SETTINGS_KEY] = settings
 
     settings["templates"] = copy.deepcopy(FRESH_DEFAULT_TEMPLATES)
+    # 频率配置组只补齐缺失的内置项：用户已改过的权重或自建配置组不因预设升级被覆盖。
+    existing_profiles = settings.get(ck.WEIGHT_PROFILES_KEY)
+    existing_list = existing_profiles if isinstance(existing_profiles, list) else []
+    existing_by_id = {
+        str(item.get("id")): item
+        for item in existing_list
+        if isinstance(item, dict) and item.get("id")
+    }
+    merged_profiles: list[dict[str, Any]] = []
+    built_in_ids: set[str] = set()
+    for default_profile in FRESH_DEFAULT_WEIGHT_PROFILES:
+        profile_id = default_profile["id"]
+        built_in_ids.add(profile_id)
+        merged_profiles.append(
+            copy.deepcopy(existing_by_id.get(profile_id) or default_profile)
+        )
+    for item in existing_list:
+        item_id = str(item.get("id") or "") if isinstance(item, dict) else ""
+        if item_id and item_id not in built_in_ids:
+            merged_profiles.append(copy.deepcopy(item))
+    settings[ck.WEIGHT_PROFILES_KEY] = merged_profiles
     settings[PRESET_REVISION_KEY] = PRESET_REVISION
     return True
 
@@ -972,6 +996,7 @@ async def apply_pending_disabled_overrides(store: Any, config: Any) -> tuple[int
 
 __all__ = [
     "FRESH_DEFAULT_TEMPLATES",
+    "FRESH_DEFAULT_WEIGHT_PROFILES",
     "LEGACY_FRIEND_PROMPT",
     "LEGACY_GROUP_PROMPT",
     "LEGACY_HISTORY_PROMPTS",

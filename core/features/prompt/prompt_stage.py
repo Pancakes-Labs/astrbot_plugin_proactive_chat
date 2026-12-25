@@ -25,7 +25,8 @@ from astrbot.api import logger
 from ....utils.time_utils import format_current_time
 from ...adapters.astrbot_tool import TOOL_LOOP_SUPPORTED
 from ...domain.context_block import BlockKind
-from ...domain.domain_enums import HookPoint, StageResult
+from ...domain.domain_enums import HookPoint, StageResult, TriggerSource
+from ...domain.group_independent import resolve_template_profile
 from ...domain.prompt_block import PromptBlock
 from ...domain.prompt_contract import (
     ROLE_SCENE,
@@ -100,20 +101,19 @@ class PromptStage(BaseStage):
             )
 
         # ---- 用户层：主动消息正文 + 输出格式预设 ----
-        # 优先消费排期阶段抽好的预选，命中失败时才现场重抽。
-        main_template, from_preset = self._resolve_template(
+        # 开启智能抽取时在 GATE 与上下文就绪后现场让决策模型选；
+        # 关闭时优先消费排期阶段抽好的预选，命中失败才按权重现场抽。
+        main_template, source_label, trace_source = await self._resolve_template(
             ctx, session_config, session_type
         )
         if main_template:
             logger.info(
                 f"[主动消息] 本轮实际使用提示词模板："
                 f"{main_template.get('name') or '(未命名)'}"
-                f"（权重为 {main_template.get('weight')}，"
-                f"来源为{'预选' if from_preset else '现场抽取'}）喵。"
+                f"（权重为 {main_template.get('weight')}，来源为{source_label}）喵。"
             )
             ctx.trace.append(
-                f"prompt_template:{main_template.get('id') or '-'}:"
-                f"{'preset' if from_preset else 'resample'}"
+                f"prompt_template:{main_template.get('id') or '-'}:{trace_source}"
             )
         else:
             logger.warning(
@@ -188,45 +188,70 @@ class PromptStage(BaseStage):
 
         return StageResult.CONTINUE
 
-    def _resolve_template(
+    async def _resolve_template(
         self,
         ctx,
         session_config: dict[str, Any],
         session_type: str,
-    ) -> tuple[dict[str, Any], bool]:
-        """取本轮使用的用户模板，返回 (模板, 是否来自预选)。
+    ) -> tuple[dict[str, Any], str, str]:
+        """取本轮使用的用户模板，返回 (模板, 日志来源标签, trace 标识)。
 
-        预选只提供 id，正文与占位符仍由本阶段处理，因此提前预选不影响
-        时间、未回复次数这类生成时刻取值。
+        群聊独立主动消息按独立频率配置组现场抽取，不消费常规预选。
+        开启智能模板抽取时优先调用决策模型，失败自动回退到预选或加权随机。
         """
-        preset_service = getattr(
-            self.orchestrator.plugin, "prompt_preset_service", None
-        )
-        if preset_service is not None:
+        plugin = self.orchestrator.plugin
+        preset_service = getattr(plugin, "prompt_preset_service", None)
+        is_independent = ctx.trigger is TriggerSource.GROUP_INDEPENDENT
+        profile = resolve_template_profile(session_config) if is_independent else None
+
+        if preset_service is not None and is_independent:
             try:
-                template, from_preset = preset_service.consume_for_generation(
-                    ctx.session_id
+                preset_service.clear(ctx.session_id)
+            except Exception:  # noqa: BLE001
+                pass
+
+        avoid = self._avoid_fingerprints(ctx.session_id, session_config, preset_service)
+        smart_service = getattr(plugin, "smart_template_service", None)
+        if smart_service is not None:
+            try:
+                smart_picked = await smart_service.pick_template(
+                    ctx,
+                    session_config,
+                    profile=profile,
+                    avoid=avoid,
                 )
+            except Exception as e:  # noqa: BLE001 - 智能抽取异常绝不阻断生成
+                logger.warning(f"[主动消息] 智能模板抽取异常，回退常规抽取喵: {e}")
+                smart_picked = None
+            if smart_picked is not None:
+                if preset_service is not None and not is_independent:
+                    try:
+                        preset_service.clear(ctx.session_id)
+                    except Exception:  # noqa: BLE001
+                        pass
+                return smart_picked, "智能抽取", "smart"
+
+        if preset_service is not None and not is_independent:
+            try:
+                template, _ = preset_service.consume_for_generation(ctx.session_id)
             except Exception as e:  # noqa: BLE001 - 预选异常不应中断生成
                 logger.warning(f"[主动消息] 读取提示词预选失败，改为现场抽取喵: {e}")
-                template, from_preset = None, False
+                template = None
             if template is not None:
-                return template, from_preset
+                return template, "预选", "preset"
 
-        # 没有预选（手动触发、预选缺失或服务不可用）：现场按权重抽一次。
-        # 回避参数与排期路径保持一致。
         rng = random.Random()
-        avoid = self._avoid_fingerprints(ctx.session_id, session_config, preset_service)
         template = (
             resolve_active_template(
                 session_config,
                 session_type=session_type,
+                profile=profile,
                 rng=rng,
                 avoid=avoid,
             )
             or {}
         )
-        return template, False
+        return template, "现场抽取", "resample"
 
     @staticmethod
     def _avoid_fingerprints(

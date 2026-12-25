@@ -299,12 +299,28 @@
      *
      * poolKeys 是本盒「凑整 100」需要一起缩放的全部条目。
      */
-    function buildDecks(templates) {
+    function buildDecks(templates, weightProfiles, activeProfileId) {
         const list = Array.isArray(templates) ? templates : [];
         const friendPool = buildPool(list, 'friend');
         const groupPool = buildPool(list, 'group');
-        const friendStats = probabilitiesOf(friendPool);
-        const groupStats = probabilitiesOf(groupPool);
+        const activeProfile = (Array.isArray(weightProfiles) ? weightProfiles : [])
+            .find((profile) => profile && profile.id === activeProfileId);
+        const overrides = activeProfile && activeProfile.weights ? activeProfile.weights : null;
+        // 概率与光谱按活动配置组调整权重（压空的池与运行期一致回退原池），不改写真实模板数据。
+        const applyOverrides = (pool) => {
+            if (!overrides || !Object.keys(overrides).length) return pool;
+            const hasOverride = (item) => Object.prototype.hasOwnProperty.call(overrides, item.id);
+            const adjusted = pool
+                .filter((item) => !(hasOverride(item) && Number(overrides[item.id] || 0) <= 0))
+                .map((item) => (
+                    hasOverride(item) ? { ...item, weight: Math.max(0, Number(overrides[item.id]) || 0) } : item
+                ));
+            return adjusted.length ? adjusted : pool;
+        };
+        const friendPoolAdjusted = applyOverrides(friendPool);
+        const groupPoolAdjusted = applyOverrides(groupPool);
+        const friendStats = probabilitiesOf(friendPoolAdjusted);
+        const groupStats = probabilitiesOf(groupPoolAdjusted);
 
         const friendItems = list.filter((item) => item.scope === 'friend');
         const groupItems = list.filter((item) => item.scope === 'group');
@@ -378,8 +394,8 @@
                 ratioSegments(friendItems, (item) => friendStats.map[item.__ui_key]),
                 friendPool.map((item) => item.__ui_key),
                 friendStats.total,
-                '池权重',
-                ratioSegments(friendPool, (item) => friendStats.map[item.__ui_key]),
+                activeProfile ? '配置组池权重' : '池权重',
+                ratioSegments(friendPoolAdjusted, (item) => friendStats.map[item.__ui_key]),
             ),
             group: buildDeck(
                 DECK_META.group,
@@ -388,8 +404,8 @@
                 ratioSegments(groupItems, (item) => groupStats.map[item.__ui_key]),
                 groupPool.map((item) => item.__ui_key),
                 groupStats.total,
-                '池权重',
-                ratioSegments(groupPool, (item) => groupStats.map[item.__ui_key]),
+                activeProfile ? '配置组池权重' : '池权重',
+                ratioSegments(groupPoolAdjusted, (item) => groupStats.map[item.__ui_key]),
             ),
             any: buildDeck(
                 DECK_META.any,
