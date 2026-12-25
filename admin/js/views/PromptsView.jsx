@@ -138,6 +138,8 @@ function PromptsView() {
     const [profilesOpen, setProfilesOpen] = useState(false);
     const [profilesDirty, setProfilesDirty] = useState(false);
     const profilesDirtyRef = useRef(false);
+    // 最近一次从服务端同步/保存成功的配置组快照，取消编辑时同步回滚到此快照。
+    const savedProfilesSnapshotRef = useRef({ weightProfiles: [], activeWeightProfile: '' });
 
     const [openDeck, setOpenDeck] = useState(readDeckMemory);
     // 挂载即落位：切页回来不重播飞入，只有用户换盒时才由 commitDeck 打开动画。
@@ -189,8 +191,22 @@ function PromptsView() {
     // 加载序号：首屏加载与多次广播可能并发，只有最新请求能写状态。
     const loadSeqRef = useRef(0);
 
-    const load = useCallback(async (silent, options) => {
-        const forceProfiles = Boolean(options && options.forceProfiles);
+    const cloneProfiles = (list) => JSON.parse(JSON.stringify(Array.isArray(list) ? list : []));
+
+    const applyServerProfiles = (data) => {
+        const nextProfiles = cloneProfiles(data.weight_profiles);
+        const nextActive = String(data.active_weight_profile || '');
+        savedProfilesSnapshotRef.current = {
+            weightProfiles: nextProfiles,
+            activeWeightProfile: nextActive,
+        };
+        setWeightProfiles(cloneProfiles(nextProfiles));
+        setActiveWeightProfile(nextActive);
+        setProfilesDirty(false);
+        profilesDirtyRef.current = false;
+    };
+
+    const load = useCallback(async (silent) => {
         loadSeqRef.current += 1;
         const seq = loadSeqRef.current;
         if (!silent) {
@@ -202,9 +218,9 @@ function PromptsView() {
             if (seq !== loadSeqRef.current) return;
             // 有未保存改动、或有一张还没提交的草稿时，不接受后台同步：
             // 否则用户刚填的内容会凭空消失。草稿不计入 dirty，
-            // 所以这里必须单独判一次 draftRef；配置组同理（取消编辑时强制回读服务端配置组）。
+            // 所以这里必须单独判一次 draftRef；配置组同理。
             const skipTemplates = silent && (dirtyRef.current || draftRef.current);
-            const skipProfiles = !forceProfiles && silent && profilesDirtyRef.current;
+            const skipProfiles = silent && profilesDirtyRef.current;
             if (skipTemplates && skipProfiles) return;
             // 沿用旧的页面内键：否则重新取数后 editingKey 指向已不存在的条目，
             // 正在编辑的模态会凭空消失（这是之前"展开态丢失"的根因）。
@@ -216,9 +232,7 @@ function PromptsView() {
                 setDirty(false);
             }
             if (!skipProfiles) {
-                setWeightProfiles(Array.isArray(data.weight_profiles) ? data.weight_profiles : []);
-                setActiveWeightProfile(String(data.active_weight_profile || ''));
-                setProfilesDirty(false);
+                applyServerProfiles(data);
             }
             setSavedAt(Date.now());
         } catch (e) {
@@ -745,9 +759,7 @@ function PromptsView() {
                 weight_profiles: weightProfiles,
                 active_weight_profile: activeWeightProfile,
             });
-            setWeightProfiles(Array.isArray(data.weight_profiles) ? data.weight_profiles : []);
-            setActiveWeightProfile(String(data.active_weight_profile || ''));
-            setProfilesDirty(false);
+            applyServerProfiles(data);
             setSavedAt(Date.now());
             setProfilesOpen(false);
             const warnings = data.warnings || [];
@@ -788,11 +800,19 @@ function PromptsView() {
         }
     };
 
-    // 关闭配置组弹窗时若还有未保存修改，给出确认避免误关丢失。
+    // 关闭配置组弹窗时若还有未保存修改，给出确认并同步回滚到本地已保存快照：
+    // 不走异步网络请求，避免请求未返回期间的新编辑被旧响应覆盖。
     const closeProfilesDialog = () => {
         if (saving) return;
         if (profilesDirty && !window.confirm('频率配置组有未保存的修改，确定关闭吗？')) return;
-        if (profilesDirty) load(true, { forceProfiles: true });
+        if (profilesDirty) {
+            const snapshot = savedProfilesSnapshotRef.current;
+            setWeightProfiles(cloneProfiles(snapshot.weightProfiles));
+            setActiveWeightProfile(snapshot.activeWeightProfile);
+            setProfilesDirty(false);
+            profilesDirtyRef.current = false;
+            setSimulateResult(null);
+        }
         setProfilesOpen(false);
     };
 
