@@ -717,6 +717,7 @@ class SenderService:
             return False
 
         # 群聊发送成功后重置沉默倒计时，等待下一轮静默再触发。
+        # 群聊独立主动消息计时器不受群聊活跃影响，不在这里重置。
         if is_group_umo(session_id):
             await plugin.scheduler_service.reset_group_silence_timer(session_id)
             logger.info(

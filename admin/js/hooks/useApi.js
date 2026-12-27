@@ -45,6 +45,14 @@
             `/api/timers/${encodeURIComponent(session)}/finish${timerKind ? `?timer_kind=${encodeURIComponent(timerKind)}` : ''}`,
             {},
         ),
+        triggerGroupIndependent: (session) => HttpUtil.post(
+            `/api/timers/${encodeURIComponent(session)}/group-independent/trigger`,
+            {},
+        ),
+        rescheduleGroupIndependent: (session) => HttpUtil.post(
+            `/api/timers/${encodeURIComponent(session)}/group-independent/reschedule`,
+            {},
+        ),
         resetTimer: (session, timerKind) => HttpUtil.post(
             `/api/timers/${encodeURIComponent(session)}/reset${timerKind ? `?timer_kind=${encodeURIComponent(timerKind)}` : ''}`,
             {},
@@ -63,6 +71,8 @@
         // 提示词管理专用接口：与配置页的模板编辑互不影响，走独立路径。
         listPrompts: () => HttpUtil.get('/api/prompts'),
         updatePrompts: (templates) => HttpUtil.put('/api/prompts', { templates }),
+        // 保存频率配置组时连同模板与当前配置组一起提交。
+        updatePromptProfiles: (payload) => HttpUtil.put('/api/prompts', payload),
         previewPrompt: (payload) => HttpUtil.post('/api/prompts/preview', payload),
         simulatePrompts: (payload) => HttpUtil.post('/api/prompts/simulate', payload),
         exportPrompts: () => HttpUtil.get('/api/prompts/export'),

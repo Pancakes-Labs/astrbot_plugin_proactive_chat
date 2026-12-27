@@ -106,6 +106,9 @@ class FlowOrchestrator:
 
     async def _on_reschedule(self, ctx: ProactiveContext, reset: bool) -> None:
         """需要重新调度下一次主动消息。"""
+        # 群聊独立主动消息走自身的独立计时器重排，不注册 APScheduler 延迟任务。
+        if ctx.trigger is TriggerSource.GROUP_INDEPENDENT:
+            return
         plugin = self.plugin
         cancelled = [False]
 
@@ -136,6 +139,27 @@ class FlowOrchestrator:
             logger.error("[主动消息] check_and_chat 任务发生致命错误喵:")
             logger.error(f"[主动消息] 错误类型喵: {type(error).__name__}")
             logger.error(f"[主动消息] 错误信息喵: {error}")
+
+        if error is not None and plugin.telemetry and plugin.telemetry.enabled:
+            plugin._track_task(
+                asyncio.create_task(
+                    plugin.telemetry.track_error(
+                        error, module="core.chat_flow.check_and_chat"
+                    )
+                )
+            )
+
+        # 独立链路异常只清理可能残留的排期字段，下一轮由独立计时器回调负责重排。
+        if ctx.trigger is TriggerSource.GROUP_INDEPENDENT:
+            try:
+                async with plugin.data_lock:
+                    if plugin.scheduler_service.clear_session_schedule_state(
+                        session_id, keep_mute=True
+                    ):
+                        await plugin.storage_service.save_data()
+            except Exception as clean_e:  # noqa: BLE001
+                logger.debug(f"[主动消息] 清理独立任务排期状态失败喵: {clean_e}")
+            return
 
         try:
             async with plugin.data_lock:
@@ -172,32 +196,20 @@ class FlowOrchestrator:
                 f"[主动消息] {plugin.session_service.get_session_log_str(session_id)} 的主动消息已被取消，错误兜底跳过重新排期喵。"
             )
 
-        if error is not None and plugin.telemetry and plugin.telemetry.enabled:
-            plugin._track_task(
-                asyncio.create_task(
-                    plugin.telemetry.track_error(
-                        error, module="core.chat_flow.check_and_chat"
-                    )
-                )
-            )
-
     # ------------------------------------------------------------------
     # 主入口
     # ------------------------------------------------------------------
     async def run(
         self, session_id: str, trigger: TriggerSource = TriggerSource.SCHEDULE
-    ) -> None:
-        """执行一次完整的主动消息流程。
-
-        构建上下文并交由流水线执行；发生异常时走 _on_abort 兜底；
-        无论成败都会释放手动触发占用状态。
-        """
+    ) -> ProactiveContext | None:
+        """执行一次完整的主动消息流程并返回本轮上下文（供调用方检查投递结果）。"""
         plugin = self.plugin
         if getattr(plugin, "_terminating", False):
             logger.debug("[主动消息] 插件正在终止，跳过本次 check_and_chat 喵。")
-            return
+            return None
 
         normalized_session_id = plugin.session_service.normalize_session_id(session_id)
+        ctx = None
         try:
             session_config = plugin.config_service.get_session_config(
                 normalized_session_id
@@ -216,7 +228,8 @@ class FlowOrchestrator:
             await runner.run(ctx)
         except Exception as e:
             await self._on_abort(
-                build_context(
+                ctx
+                or build_context(
                     normalized_session_id,
                     plugin.session_service.build_session_key(normalized_session_id),
                     trigger,
@@ -228,6 +241,7 @@ class FlowOrchestrator:
             # 只有手动触发才持有该占用。
             if trigger is TriggerSource.MANUAL:
                 await self.clear_manual_trigger_state(normalized_session_id)
+        return ctx
 
     async def _cleanup_group_schedule_state(self, session_id: str) -> None:
         """群聊成功发送后清理残留调度状态（与旧实现时机一致）。"""

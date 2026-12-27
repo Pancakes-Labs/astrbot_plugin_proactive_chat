@@ -29,6 +29,7 @@ class TriggerSource(Enum):
     SCHEDULE = "schedule"  # 持久化定时任务（私聊）
     AUTO_TRIGGER = "auto_trigger"  # 插件启动后的自动触发
     GROUP_IDLE = "group_idle"  # 群聊沉默倒计时
+    GROUP_INDEPENDENT = "group_independent"  # 群聊独立计时器（不受群聊活跃影响）
     MANUAL = "manual"  # Web 管理端手动立即触发
 
 

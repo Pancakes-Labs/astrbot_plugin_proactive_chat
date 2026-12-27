@@ -291,14 +291,36 @@ class ApiRoutes:
         async def list_prompts():
             return prompt_admin.build_list_payload()
 
-        # 整表保存模板。
+        # 整表保存模板，或仅保存频率配置组与当前配置组（不触碰本地未保存的模板草稿）。
         @app.put("/api/prompts")
         async def update_prompts(payload: dict[str, Any]):
-            templates = payload.get("templates")
-            if not isinstance(templates, list):
+            has_templates = "templates" in payload
+            has_profiles = "weight_profiles" in payload
+            has_active = "active_weight_profile" in payload
+            if not (has_templates or has_profiles or has_active):
+                return JSONResponse(
+                    {"error": "缺少 templates 或频率配置组字段"}, status_code=400
+                )
+            if has_templates and not isinstance(payload.get("templates"), list):
                 return JSONResponse({"error": "模板必须是数组"}, status_code=400)
 
-            warnings = prompt_admin.save_templates(templates)
+            warnings: list[str] = []
+            if has_templates:
+                warnings.extend(prompt_admin.save_templates(payload.get("templates")))
+            if has_profiles:
+                warnings.extend(
+                    prompt_admin.save_weight_profiles(
+                        payload.get("weight_profiles"),
+                        payload.get("active_weight_profile"),
+                    )
+                )
+            elif has_active:
+                settings = prompt_admin._prompt_settings(create=True)
+                from ..domain.config_keys import ACTIVE_WEIGHT_PROFILE_KEY
+
+                settings[ACTIVE_WEIGHT_PROFILE_KEY] = str(
+                    payload.get("active_weight_profile") or ""
+                ).strip()
             failed = _persist_prompts("保存提示词")
             if failed is not None:
                 return failed
@@ -364,6 +386,8 @@ class ApiRoutes:
                 rounds=rounds,
                 seed=seed,
                 draft_templates=payload.get("templates"),
+                draft_profiles=payload.get("weight_profiles"),
+                active_profile=payload.get("active_weight_profile"),
             )
 
         # 导出模板包。
@@ -496,17 +520,27 @@ class ApiRoutes:
             if callable(invalidate_providers):
                 invalidate_providers()
 
+            save_error: Exception | None = None
             try:
                 plugin.config.save_config()
             except Exception as e:
+                save_error = e
+
+            # 配置变更可能开启/关闭/调整独立主动消息：内存配置已生效即立即同步计时器。
+            try:
+                await plugin.scheduler_service.setup_group_independent_timers()
+            except Exception as e:
+                logger.warning(f"[主动消息] 同步群聊独立计时器失败喵: {e}")
+
+            if save_error is not None:
                 # 内存已更新但落盘失败：仍广播以保持前端与内存一致，并明确报错。
-                logger.error(f"[主动消息] 保存配置失败喵: {e}")
+                logger.error(f"[主动消息] 保存配置失败喵: {save_error}")
                 await _broadcast_web_update("config")
                 return JSONResponse(
                     {
                         "ok": False,
                         "error": "配置已应用到内存，但保存到磁盘失败",
-                        "message": str(e),
+                        "message": str(save_error),
                     },
                     status_code=500,
                 )
@@ -640,6 +674,12 @@ class ApiRoutes:
                     )
                 )
 
+            # 内存中的生效配置已变化（即使落盘失败），同步重建或摘除该会话的独立计时器。
+            try:
+                await plugin.scheduler_service.sync_group_independent_timer(normalized)
+            except Exception as e:
+                logger.warning(f"[主动消息] 同步会话独立主动消息计时器失败喵: {e}")
+
             # 会话 override 可能包含 persona_id，必须在广播前失效该会话的
             # 人格缓存，否则状态卡片与任务列表会继续显示旧人格。
             invalidate = getattr(state, "invalidate_persona_cache", None)
@@ -668,6 +708,11 @@ class ApiRoutes:
         async def reset_session_config(umo: str):
             normalized = plugin.session_service.normalize_session_id(umo)
             saved = await plugin.session_override_manager.delete_override(normalized)
+            # 删除覆写会回到全局配置：按恢复后的配置保留/重建或摘除独立计时器。
+            try:
+                await plugin.scheduler_service.sync_group_independent_timer(normalized)
+            except Exception as e:
+                logger.debug(f"[主动消息] 恢复会话群聊独立计时器配置失败喵: {e}")
             # 删除覆写同样会改变生效人格，需与写入路径一致地失效缓存。
             invalidate = getattr(state, "invalidate_persona_cache", None)
             if callable(invalidate):
@@ -1003,7 +1048,13 @@ class ApiRoutes:
         @app.post("/api/jobs/{umo:path}/trigger")
         async def trigger_job(umo: str):
             normalized = plugin.session_service.normalize_session_id(umo)
-            if normalized in plugin.manual_trigger_sessions:
+            scheduler_service = getattr(plugin, "scheduler_service", None)
+            busy = (
+                scheduler_service.is_session_trigger_in_progress(normalized)
+                if scheduler_service is not None
+                else normalized in plugin.manual_trigger_sessions
+            )
+            if busy:
                 return JSONResponse(
                     {
                         "ok": False,
@@ -1104,6 +1155,39 @@ class ApiRoutes:
                 "scheduled": bool(result.get("scheduled")),
                 "message": "已结束计时器，下一次主动消息已进入任务管理页",
             }
+
+        # 群聊独立计时器：立即按独立链路发一轮，或重抽下一轮倒计时。
+        @app.post("/api/timers/{umo:path}/group-independent/trigger")
+        async def trigger_group_independent_timer(umo: str):
+            normalized = plugin.session_service.normalize_session_id(umo)
+            result = await plugin.scheduler_service.trigger_group_independent_now(
+                normalized
+            )
+            await _broadcast_web_update("timers")
+            if not result.get("ok"):
+                code = 409 if result.get("reason") == "in_progress" else 400
+                return JSONResponse(
+                    {"ok": False, "error": result.get("message", "触发失败")},
+                    status_code=code,
+                )
+            return {"ok": True, "message": result.get("message")}
+
+        @app.post("/api/timers/{umo:path}/group-independent/reschedule")
+        async def reschedule_group_independent_timer(umo: str):
+            normalized = plugin.session_service.normalize_session_id(umo)
+            result = await plugin.scheduler_service.reschedule_group_independent_timer(
+                normalized
+            )
+            await _broadcast_web_update("timers")
+            if not result.get("ok"):
+                code = 409 if result.get("reason") == "in_progress" else 400
+                error = (
+                    "会话未启用独立主动消息或正在立即触发中"
+                    if code == 409
+                    else "会话未启用或群聊独立主动消息未开启"
+                )
+                return JSONResponse({"ok": False, "error": error}, status_code=code)
+            return {"ok": True, "message": result.get("message")}
 
         # 按当前配置重新开始计时，不发送消息也不改动未回复计数。
         @app.post("/api/timers/{umo:path}/reset")

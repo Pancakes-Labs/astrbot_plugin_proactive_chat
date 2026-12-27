@@ -15,6 +15,7 @@ from __future__ import annotations
 
 from astrbot.api import logger
 
+from ...domain.content_text import reduce_segment_text
 from ...domain.context_block import BlockKind, ContextBlock
 
 # 允许裁剪的类型，按先后顺序。
@@ -28,29 +29,65 @@ TRIM_ORDER: tuple[BlockKind, ...] = (
 ELLIPSIS = "..."
 
 
-def _block_length(block: ContextBlock) -> int:
-    """估算块的正文长度；非文本内容按 0 计（不参与字符预算）。"""
+def _message_text_length(item: object) -> int:
+    """统计单条历史消息实际参与模型输入的文本长度。"""
+    if isinstance(item, dict):
+        content = item.get("content", "")
+    else:
+        content = getattr(item, "content", item)
+    return len(reduce_segment_text(content))
+
+
+def _block_length(block: ContextBlock, *, include_history: bool = True) -> int:
+    """估算块实际注入内容的文本长度；非文本内容按 0 计。
+
+    STABLE_HISTORY 只统计消息正文，不能用 str(dict) 把结构开销算进去；
+    平台流水可用导致对话历史不注入时，仅保留人格预设对话部分。
+    """
     content = block.content
+    if block.kind is BlockKind.STABLE_HISTORY:
+        if not isinstance(content, list):
+            return 0
+        items = content
+        if not include_history:
+            try:
+                begin_count = int(block.metadata.get("begin_dialogs", 0) or 0)
+            except Exception:
+                begin_count = 0
+            items = content[: max(begin_count, 0)]
+        return sum(_message_text_length(item) for item in items)
     if isinstance(content, str):
         return len(content)
     if isinstance(content, list):
-        return sum(len(str(item)) for item in content)
+        return sum(_message_text_length(item) for item in content)
     return 0
 
 
 def apply_budget(
-    blocks: list[ContextBlock], max_chars: int
+    blocks: list[ContextBlock],
+    max_chars: int,
+    *,
+    include_history: bool = True,
 ) -> tuple[list[ContextBlock], bool]:
     """按可裁剪内容的总量上限裁剪上下文块，返回 (结果块列表, 是否发生裁剪)。
 
     只对文本类内容做硬截断，不改变块的 kind 与 source。
+    include_history 表示对话历史是否实际参与本轮注入（与 ctx.history 口径一致）。
     """
     limit = int(max_chars or 0)
     if limit <= 0 or not blocks:
         return blocks, False
 
-    trimmable = sum(_block_length(b) for b in blocks if b.kind in TRIM_ORDER)
-    protected = sum(_block_length(b) for b in blocks if b.kind not in TRIM_ORDER)
+    trimmable = sum(
+        _block_length(b, include_history=include_history)
+        for b in blocks
+        if b.kind in TRIM_ORDER
+    )
+    protected = sum(
+        _block_length(b, include_history=include_history)
+        for b in blocks
+        if b.kind not in TRIM_ORDER
+    )
 
     # 保护内容超限只能告警：裁掉人格或历史比超预算更糟。
     if protected > limit:

@@ -27,7 +27,10 @@ from ..domain.config_keys import (
     PROMPT_SETTINGS_KEY,
     SESSION_DEFAULTS_KEY,
 )
-from ..domain.prompt_presets import build_preset_templates
+from ..domain.prompt_presets import (
+    build_default_weight_profiles,
+    build_preset_templates,
+)
 from ..pipeline.feature_registry import FeatureRegistry
 from ..pipeline.schema_merge import (
     ensure_config_defaults,
@@ -82,33 +85,42 @@ class ConfigAssemblyService:
 
     @staticmethod
     def _verify_preset_schema_consistency(schema: dict[str, Any]) -> None:
-        """校验 schema 里的默认模板与 prompt_presets 完全一致。
+        """校验 schema 里的默认模板与频率配置组和 prompt_presets 完全一致。
 
         两处内容必须逐字相同：schema 的 default 决定「重置配置」时还原成什么，
         prompt_presets 决定「预设强推」时写入什么。一旦漂移，用户会遇到
         「恢复默认后行为与新装用户不同」这种极难排查的问题。
         """
         try:
-            node = schema[SESSION_DEFAULTS_KEY]["items"][PROMPT_SETTINGS_KEY]["items"][
-                "templates"
+            prompt_items = schema[SESSION_DEFAULTS_KEY]["items"][PROMPT_SETTINGS_KEY][
+                "items"
             ]
-            schema_templates = node.get("default")
         except (KeyError, TypeError):
             logger.warning(
-                "[主动消息] schema 中未找到默认的提示词模板配置，"
+                "[主动消息] schema 中未找到提示词配置分组，"
                 "重置配置将无法还原出厂模板喵。"
             )
             return
 
-        expected = build_preset_templates()
-        if schema_templates == expected:
-            return
+        schema_templates = (prompt_items.get("templates") or {}).get("default")
+        if schema_templates != build_preset_templates():
+            expected = build_preset_templates()
+            logger.warning(
+                "[主动消息] schema 默认模板与预设不一致喵："
+                f"schema {len(schema_templates or [])} 条 / 代码 {len(expected)} 条。"
+                "重置配置与预设强推会得到不同结果，请同步两处内容。"
+            )
 
-        logger.warning(
-            "[主动消息] schema 默认模板与预设不一致喵："
-            f"schema {len(schema_templates or [])} 条 / 代码 {len(expected)} 条。"
-            "重置配置与预设强推会得到不同结果，请同步两处内容。"
-        )
+        # 频率配置组与模板同属出厂体验，出现漂移会让恢复默认得到空配置组。
+        schema_profiles = (prompt_items.get("weight_profiles") or {}).get("default")
+        if schema_profiles != build_default_weight_profiles():
+            expected_profiles = build_default_weight_profiles()
+            logger.warning(
+                "[主动消息] schema 默认频率配置组与预设不一致喵："
+                f"schema {len(schema_profiles or [])} 组 / "
+                f"代码 {len(expected_profiles)} 组。"
+                "请同步两处内容。"
+            )
 
     def _assemble_runtime_schema(self) -> None:
         """合并 Feature 声明与静态 schema，并做一致性自检。"""

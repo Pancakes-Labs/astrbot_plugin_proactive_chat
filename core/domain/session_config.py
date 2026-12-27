@@ -13,6 +13,7 @@ from .config_keys import (
     ADMIN_USERS_KEY,
     CONTEXT_SETTINGS_KEY,
     ENABLED_KEY,
+    GROUP_INDEPENDENT_SETTINGS_KEY,
     GROUP_SILENCE_SETTINGS_KEY,
     LEGACY_FRIEND_SETTINGS_KEY,
     LEGACY_GROUP_SETTINGS_KEY,
@@ -123,6 +124,10 @@ class SessionConfig:
         return self.section(GROUP_SILENCE_SETTINGS_KEY)
 
     @property
+    def group_independent_settings(self) -> dict[str, Any]:
+        return self.section(GROUP_INDEPENDENT_SETTINGS_KEY)
+
+    @property
     def tts_settings(self) -> dict[str, Any]:
         return self.section(TTS_SETTINGS_KEY)
 
@@ -140,6 +145,7 @@ __all__ = [
     "ADMIN_USERS_KEY",
     "CONTEXT_SETTINGS_KEY",
     "ENABLED_KEY",
+    "GROUP_INDEPENDENT_SETTINGS_KEY",
     "GROUP_SILENCE_SETTINGS_KEY",
     "LEGACY_FRIEND_SETTINGS_KEY",
     "LEGACY_GROUP_SETTINGS_KEY",

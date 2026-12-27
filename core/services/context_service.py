@@ -1294,11 +1294,26 @@ class ContextService:
         # 预算之后再加就会绕过总量兜底。
         self._prepend_begin_dialogs(blocks)
 
-        blocks, trimmed = apply_budget(blocks, self.CONTEXT_TOTAL_BUDGET_CHARS)
+        # 预算前先按当前平台流水可用性判定对话历史是否注入，
+        # 避免把不会发给模型的整份历史计入不可裁剪额度造成误报。
+        pre_injected = self._effective_injected_count(blocks)
+        platform_meta = meta.get("platform_history")
+        if platform_meta is not None:
+            platform_meta["injected_count"] = pre_injected
+        include_history, _ = resolve_history_policy(
+            source_mode,
+            pre_injected > 0,
+            settings.get("_session_type", ""),
+        )
+
+        blocks, trimmed = apply_budget(
+            blocks,
+            self.CONTEXT_TOTAL_BUDGET_CHARS,
+            include_history=include_history,
+        )
 
         # 预算可能整块丢弃流水，或在正文层把它截空；
         # 因此历史策略必须按裁剪后的实际结果判定，不能用裁剪前的计数。
-        platform_meta = meta.get("platform_history")
         if platform_meta is not None:
             platform_meta["injected_count"] = self._effective_injected_count(blocks)
 
