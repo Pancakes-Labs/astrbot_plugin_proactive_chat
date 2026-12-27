@@ -65,6 +65,7 @@ from ..domain.tool_policy import (
 # 工具循环依赖的框架符号按可用性探测：任一缺失时整体降级为不可用，
 # 由服务层回退单轮生成，不能让导入失败顺着 feature 装配把插件加载搞挂。
 try:  # pragma: no cover - 取决于 AstrBot 版本
+    from astrbot.core.agent.runners.base import AgentState
     from astrbot.core.agent.runners.tool_loop_agent_runner import (
         ToolLoopAgentRunner,
     )
@@ -78,6 +79,7 @@ try:  # pragma: no cover - 取决于 AstrBot 版本
 
     TOOL_LOOP_SUPPORTED = True
 except ImportError:  # pragma: no cover
+    AgentState = None  # type: ignore[assignment]
     ToolLoopAgentRunner = None  # type: ignore[assignment]
     FunctionTool = object  # type: ignore[assignment,misc]
     ToolSet = None  # type: ignore[assignment]
@@ -986,8 +988,23 @@ async def _consume_steps(
         probe=probe,
     )
     watchdog.start()
+    emit_call_ids: set = set()
     try:
         async for response in runner.step_until_done(policy.max_steps):
+            _track_emit_tool_call(response, emit_call_ids)
+            # 代理发送工具只收集不发送，若放任循环继续，容易在收尾轮返回空输出或挂起请求。
+            # 收到该工具结果且已有可投递内容时直接把循环标记为正常完成，不再发起下一轮模型请求。
+            if (
+                getattr(response, "type", "") == "tool_call_result"
+                and collector.has_content
+                and not runner.done()
+                and _is_emit_tool_result(response, emit_call_ids)
+            ):
+                logger.info(
+                    "[主动消息] 代理发送工具已收集到可投递内容，结束后续模型往返喵。"
+                )
+                _complete_runner_after_emit(runner)
+
             # 只有 agent_stats 标记一次完整的模型往返。
             if getattr(response, "type", "") == "agent_stats":
                 collector.rounds += 1
@@ -1021,6 +1038,59 @@ async def _consume_steps(
             "已请求中止并按已收集内容收敛喵。"
         )
     return budget_exceeded
+
+
+def _response_json_items(response: Any) -> list[dict]:
+    """从 AgentResponse 的事件链中取出所有 Json 组件的 data 字典。"""
+    chain = getattr(getattr(response, "data", None), "chain", None)
+    items = getattr(chain, "chain", None) or []
+    return [
+        item.data for item in items if isinstance(getattr(item, "data", None), dict)
+    ]
+
+
+def _track_emit_tool_call(response: Any, emit_call_ids: set) -> None:
+    """记录代理发送工具产生的 tool_call ID，供后续 tool_call_result 配对。"""
+    if getattr(response, "type", "") != "tool_call":
+        return
+    for data in _response_json_items(response):
+        if data.get("name") == PROXY_SEND_TOOL_NAME and data.get("id") is not None:
+            emit_call_ids.add(data["id"])
+
+
+def _is_emit_tool_result(response: Any, emit_call_ids: set) -> bool:
+    """判断当前 tool_call_result 是否属于代理发送工具。
+
+    若框架事件里读不到 ID 配对，退回到 collector.has_content 兜底，
+    避免未知格式导致永远不收尾。
+    """
+    ids = [
+        data["id"]
+        for data in _response_json_items(response)
+        if "id" in data and "result" in data
+    ]
+    if ids and emit_call_ids:
+        return any(call_id in emit_call_ids for call_id in ids)
+    return True
+
+
+def _complete_runner_after_emit(runner: Any) -> None:
+    """将已完成代理发送的循环置为正常完成态，不触发 aborted 分支。
+
+    Runner 在收到 tool_call_result 时仍挂起在 yield 处，恢复迭代后会先把
+    工具调用与结果写回上下文再退出循环，因此不会留下孤立的工具调用记录。
+    """
+    try:
+        transition = getattr(runner, "_transition_state", None)
+        if AgentState is not None and callable(transition):
+            transition(AgentState.DONE)
+            return
+        state_enum = type(getattr(runner, "_state", None))
+        done_state = getattr(state_enum, "DONE", None)
+        if done_state is not None and callable(transition):
+            transition(done_state)
+    except Exception:  # noqa: BLE001 - 状态切换失败交由步数上限机制兜底
+        logger.debug("[主动消息] 标记工具循环完成态失败，交由步数机制收尾喵。")
 
 
 class _RequestWatchdog:
