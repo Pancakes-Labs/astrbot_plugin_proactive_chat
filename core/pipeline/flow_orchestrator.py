@@ -28,12 +28,13 @@ from ..domain.history_marker import (
     normalize_archive_mode,
 )
 from ..domain.request_context import ProactiveContext
-from ..domain.schedule_band import BAND_SILENCE
+from ..domain.schedule_band import BAND_SILENCE, STRATEGY_BAND, resolve_strategy
 from ..domain.session_key import is_friend_type, is_group_type
 from ..features.feature_manifest import build_default_features
 from .feature_registry import FeatureRegistry
 from .flow_context import build_context
 from .pipeline_runner import PipelineRunner
+from .run_report_panel import print_run_report
 
 
 class FlowOrchestrator:
@@ -118,14 +119,53 @@ class FlowOrchestrator:
             cancelled[0] = self._consume_trigger_cancel(ctx)
             return cancelled[0]
 
-        await plugin.scheduler_service.schedule_next_chat_and_save(
-            ctx.session_id,
-            cancel_check=cancel_check if ctx.trigger is TriggerSource.MANUAL else None,
+        ctx.report.reschedule_attempted = True
+        ctx.report.reschedule_ok = bool(
+            await plugin.scheduler_service.schedule_next_chat_and_save(
+                ctx.session_id,
+                cancel_check=(
+                    cancel_check if ctx.trigger is TriggerSource.MANUAL else None
+                ),
+                silent=True,
+            )
         )
+        if ctx.report.reschedule_ok:
+            try:
+                sched_conf = (
+                    plugin.config_service.get_session_config(ctx.session_id) or {}
+                ).get("schedule_settings", {}) or {}
+                ctx.report.pending_band_decision = (
+                    resolve_strategy(sched_conf) == STRATEGY_BAND
+                )
+            except Exception:
+                pass
+        if cancelled[0] or ctx.report.reschedule_ok:
+            ctx.report.schedule_blocked_reason = "cancelled" if cancelled[0] else ""
+        else:
+            ctx.report.schedule_blocked_reason = self._detect_schedule_block_reason(
+                ctx.session_id
+            )
         if cancelled[0]:
-            logger.info(
+            ctx.report.cancel_consumed = True
+            logger.debug(
                 f"[主动消息] {plugin.session_service.get_session_log_str(ctx.session_id)} 的主动消息已被取消，跳过重新排期喵。"
             )
+
+    def _detect_schedule_block_reason(self, session_id: str) -> str:
+        """只读判断排期未成功的原因，供报表如实展示。"""
+        try:
+            if self.plugin.scheduler_service.is_muted(
+                self.plugin.session_data.get(session_id)
+            ):
+                return "muted"
+            session_config = self.plugin.config_service.get_session_config(session_id)
+            if not session_config:
+                return "session_config_missing"
+            if not session_config.get(ENABLED_KEY, False):
+                return "session_disabled"
+        except Exception:
+            pass
+        return ""
 
     async def _on_abort(self, ctx: ProactiveContext, error: Exception | None) -> None:
         """阶段异常时的兜底：清理调度痕迹并尝试重调度。
@@ -178,29 +218,42 @@ class FlowOrchestrator:
             cancelled[0] = self._consume_trigger_cancel(ctx)
             return cancelled[0]
 
+        ctx.report.reschedule_attempted = True
         try:
-            logger.info(
+            logger.debug(
                 f"[主动消息] 尝试重新调度 {plugin.session_service.get_session_log_str(session_id)} 的主动消息任务喵。"
             )
-            await plugin.scheduler_service.schedule_next_chat_and_save(
-                session_id,
-                cancel_check=(
-                    cancel_check if ctx.trigger is TriggerSource.MANUAL else None
-                ),
+            ctx.report.reschedule_ok = bool(
+                await plugin.scheduler_service.schedule_next_chat_and_save(
+                    session_id,
+                    cancel_check=(
+                        cancel_check if ctx.trigger is TriggerSource.MANUAL else None
+                    ),
+                    silent=True,
+                )
             )
         except Exception as se:
+            ctx.report.reschedule_ok = False
             logger.error(f"[主动消息] 在错误处理中重新调度失败喵: {se}")
 
         if cancelled[0]:
-            logger.info(
+            ctx.report.cancel_consumed = True
+            logger.debug(
                 f"[主动消息] {plugin.session_service.get_session_log_str(session_id)} 的主动消息已被取消，错误兜底跳过重新排期喵。"
+            )
+        elif not ctx.report.reschedule_ok:
+            ctx.report.schedule_blocked_reason = self._detect_schedule_block_reason(
+                session_id
             )
 
     # ------------------------------------------------------------------
     # 主入口
     # ------------------------------------------------------------------
     async def run(
-        self, session_id: str, trigger: TriggerSource = TriggerSource.SCHEDULE
+        self,
+        session_id: str,
+        trigger: TriggerSource = TriggerSource.SCHEDULE,
+        trigger_detail: str = "",
     ) -> ProactiveContext | None:
         """执行一次完整的主动消息流程并返回本轮上下文（供调用方检查投递结果）。"""
         plugin = self.plugin
@@ -223,25 +276,96 @@ class FlowOrchestrator:
                     "unanswered_count", 0
                 ),
             )
+            if trigger_detail:
+                ctx.report.trigger_detail = trigger_detail
 
             runner = self._runner or self.build_pipeline()
             await runner.run(ctx)
         except Exception as e:
-            await self._on_abort(
-                ctx
-                or build_context(
-                    normalized_session_id,
-                    plugin.session_service.build_session_key(normalized_session_id),
-                    trigger,
-                    None,
-                ),
-                e,
+            target_ctx = ctx or build_context(
+                normalized_session_id,
+                plugin.session_service.build_session_key(normalized_session_id),
+                trigger,
+                None,
             )
+            target_ctx.report.stage_exit = "exception"
+            target_ctx.report.abort_reason = f"{type(e).__name__}: {e}"
+            await self._on_abort(target_ctx, e)
+            ctx = target_ctx
         finally:
             # 只有手动触发才持有该占用。
             if trigger is TriggerSource.MANUAL:
                 await self.clear_manual_trigger_state(normalized_session_id)
+            if (
+                ctx is not None
+                and not ctx.report.defer_print
+                and not getattr(plugin, "_terminating", False)
+            ):
+                self.emit_run_report(ctx)
         return ctx
+
+    def emit_run_report(self, ctx: ProactiveContext | None) -> None:
+        """汇总最终落盘与调度状态后，一次性输出本轮报表（幂等）。"""
+        if ctx is None or getattr(ctx.report, "printed", True):
+            return
+        import time
+
+        ctx.report.printed = True
+        ctx.report.finished_mono = time.monotonic()
+        session_id = ctx.session_id
+        try:
+            session_id = self.plugin.session_service.normalize_session_id(session_id)
+        except Exception:
+            pass
+        rep = ctx.report
+        payload = {}
+        try:
+            payload = self.plugin.session_data.get(session_id) or {}
+        except Exception:
+            payload = {}
+        if rep.unanswered_after is None and not rep.pre_blocked:
+            try:
+                rep.unanswered_after = int(
+                    payload.get("unanswered_count", rep.unanswered_before) or 0
+                )
+            except (TypeError, ValueError):
+                pass
+
+        # 若外层未显式给出后续说明，按真实调度器 / 计时器句柄读取
+        if not rep.next_time_text:
+            try:
+                job = self.plugin.scheduler.get_job(session_id)
+            except Exception:
+                job = None
+            if job is not None and getattr(job, "next_run_time", None) is not None:
+                rep.next_time_text = job.next_run_time.strftime("%Y-%m-%d %H:%M:%S")
+                rep.next_note = (
+                    "兜底·待档位决策" if rep.pending_band_decision else "APScheduler"
+                )
+            elif is_group_type(
+                (
+                    self.plugin.session_service.parse_session_id(session_id)
+                    or ("", "", "")
+                )[1]
+            ) and self._is_handle_alive(
+                (self.plugin.group_timers or {}).get(session_id)
+            ):
+                rep.next_time_text = "群沉默倒计时进行中"
+                rep.next_note = "计时器句柄存活"
+            else:
+                rep.next_time_text = "未排期"
+
+        try:
+            print_run_report(self.plugin, ctx)
+        except Exception as e:
+            logger.debug(f"[主动消息] 打印主动消息执行报表失败喵: {e}")
+
+    @staticmethod
+    def _is_handle_alive(handle: Any) -> bool:
+        try:
+            return handle is not None and not handle.cancelled()
+        except Exception:
+            return handle is not None
 
     async def _cleanup_group_schedule_state(self, session_id: str) -> None:
         """群聊成功发送后清理残留调度状态（与旧实现时机一致）。"""
@@ -288,7 +412,8 @@ class FlowOrchestrator:
         """
         plugin = self.plugin
         if getattr(plugin, "_terminating", False):
-            logger.info("[主动消息] 插件正在终止，跳过本次主动消息的收尾与重调度喵。")
+            ctx.report.archive_status = "skipped"
+            logger.debug("[主动消息] 插件正在终止，跳过本次主动消息的收尾与重调度喵。")
             return
 
         session_id = ctx.session_id
@@ -320,7 +445,9 @@ class FlowOrchestrator:
                 ctx, assistant_response, outcome
             )
 
+        ctx.report.archive_chars = len(assistant_response or "")
         if not (assistant_response or "").strip():
+            ctx.report.archive_status = "empty"
             logger.debug("[主动消息] 本次结果无文本内容，跳过对话历史存档喵。")
         else:
             try:
@@ -337,12 +464,15 @@ class FlowOrchestrator:
                     conv_id,
                     assistant_response,
                 ):
-                    logger.info("[主动消息] 已成功将本次主动消息存档至对话历史喵。")
+                    ctx.report.archive_status = "verified"
+                    logger.debug("[主动消息] 已成功将本次主动消息存档至对话历史喵。")
                 else:
+                    ctx.report.archive_status = "unverified"
                     logger.warning(
                         "[主动消息] 本次主动消息已提交存档，但回读校验未命中末尾记录喵，请检查对话历史持久化是否正常喵。"
                     )
             except Exception as e:
+                ctx.report.archive_status = "failed"
                 logger.error(f"[主动消息] 存档对话历史失败喵: {e}")
                 logger.warning("[主动消息] 对话存档失败喵，但会继续执行后续步骤喵。")
 
@@ -360,14 +490,16 @@ class FlowOrchestrator:
             # 取消标记在锁内读取并消费。
             cancelled = self._consume_trigger_cancel(ctx)
             if cancelled:
-                logger.info(
+                ctx.report.cancel_consumed = True
+                logger.debug(
                     f"[主动消息] {plugin.session_service.get_session_log_str(normalized_session_id)} "
                     "的主动消息在触发生成期间被取消，跳过下一次排期喵。"
                 )
             new_unanswered_count = unanswered_index
+            ctx.report.unanswered_after = new_unanswered_count
             # 记录本轮实际发出的模板，供下一轮判重。
             self._remember_used_template(normalized_session_id, ctx)
-            logger.info(
+            logger.debug(
                 f"[主动消息] {plugin.session_service.get_session_log_str(normalized_session_id)} 的第 {new_unanswered_count} 次主动消息已发送完成，当前未回复次数: {new_unanswered_count} 次喵。"
             )
 
@@ -384,7 +516,8 @@ class FlowOrchestrator:
                 )
                 if plugin.scheduler_service.is_muted(session_payload):
                     # 另一个并发运行可能刚把会话置为静默：不再登记任务。
-                    logger.info(
+                    ctx.report.schedule_blocked_reason = "muted"
+                    logger.debug(
                         f"[主动消息] {plugin.session_service.get_session_log_str(normalized_session_id, session_config)} "
                         "当前处于静默态，跳过本次排期喵。"
                     )
@@ -402,6 +535,8 @@ class FlowOrchestrator:
                         random_interval,
                         next_trigger_time,
                     ) = plugin.scheduler_service.compute_next_trigger(schedule_conf)
+                    if resolve_strategy(schedule_conf) == STRATEGY_BAND:
+                        ctx.report.pending_band_decision = True
 
                     session_payload["next_trigger_time"] = next_trigger_time
                     session_payload["last_scheduled_at"] = scheduled_at
@@ -427,7 +562,7 @@ class FlowOrchestrator:
             await plugin.storage_service.save_data()
 
         if scheduled_job_payload is not None:
-            logger.info(
+            logger.debug(
                 f"[主动消息] 已为 {plugin.session_service.get_session_log_str(normalized_session_id, scheduled_job_payload['session_config'])} 安排下一次主动消息喵，时间：{scheduled_job_payload['run_date'].strftime('%Y-%m-%d %H:%M:%S')} 喵。"
             )
             # 智能调度：先登记兜底排期，再在安静一段延迟后由决策模型覆盖档位。
@@ -514,7 +649,7 @@ class FlowOrchestrator:
         if mode == ARCHIVE_MODE_SEMANTIC_EVENT and unanswered_index > 1:
             has_prior_marker = contains_proactive_marker(ctx.history)
             if not has_prior_marker:
-                logger.info(
+                logger.debug(
                     "[主动消息] 历史中没有既有的主动消息标记，本轮改按段首写入喵。"
                 )
 
@@ -526,7 +661,8 @@ class FlowOrchestrator:
             has_prior_marker=has_prior_marker,
         )
         # 打印存档体积。形态名取归一化后的值。
-        logger.info(
+        ctx.report.archive_mode = mode
+        logger.debug(
             f"[主动消息] 历史存档形态使用 {mode}，"
             f"本次写入 {len(text)} 字（原完整提示词为 {len(full_prompt)} 字）喵。"
         )
@@ -562,7 +698,7 @@ class FlowOrchestrator:
             since=baseline,
         )
         if user_ok and assistant_ok:
-            logger.info("[主动消息] 存档虽抛异常，但回读确认两侧均已落盘喵。")
+            logger.debug("[主动消息] 存档虽抛异常，但回读确认两侧均已落盘喵。")
             return
 
         last_error: Exception = RuntimeError("存档回退序列为空")
@@ -588,7 +724,7 @@ class FlowOrchestrator:
         if not tool_calls:
             return
         names = [str(getattr(record, "name", "") or "-") for record in tool_calls]
-        logger.info(
+        logger.debug(
             f"[主动消息] 本轮工具调用 {len(tool_calls)} 次，"
             f"共 {getattr(outcome, 'tool_rounds', 0)} 轮，"
             f"调用序列 {names}喵。"
