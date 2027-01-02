@@ -207,7 +207,7 @@ class RunReportPanel:
         base = _format_duration(total)
         ds = float(self.rep.deliver_started_mono or 0.0)
         df = float(self.rep.deliver_finished_mono or 0.0)
-        if ds > started > 0 and df >= ds:
+        if self.rep.delivery_reached and ds > started > 0 and df >= ds:
             return f"{base}（生成 {ds - started:.2f}s · 投递 {df - ds:.2f}s）"
         if self.rep.last_stage:
             stop_label = _STAGE_LABELS.get(self.rep.last_stage, self.rep.last_stage)
@@ -215,7 +215,7 @@ class RunReportPanel:
         return base
 
     def _reason_text(self) -> str:
-        code = self._outcome_code()
+        code = str(self._outcome_code() or "")
         label = _REASON_LABELS.get(code, "")
         if code == "max_unanswered" and self.rep.detail_text:
             before = self.rep.unanswered_before
@@ -236,10 +236,10 @@ class RunReportPanel:
                 label = f"{label}（{mode_text}）"
         if not label:
             if self.rep.stage_exit == "exception":
-                label = self.rep.abort_reason or "流水线执行异常"
+                label = str(self.rep.abort_reason or "流水线执行异常")
             else:
                 label = code or "主动放弃本轮"
-        return label
+        return str(label)
 
     def _model_text(self) -> str:
         rep = self.rep
@@ -445,22 +445,40 @@ class RunReportPanel:
             return "📅 后续调度", "手动触发结束（未登记持久化重排）"
         return "📅 后续调度", "未检测到已登记的下一次排期"
 
-    def build(self, width: int = 60) -> list[str]:
-        rep = self.rep
-        kind = self._classify()
-        has_error = self._has_error()
-        version = getattr(self.plugin, "version", None) or get_plugin_version()
-        panel = _PanelBuilder(width)
+    def _session_meta(self) -> tuple[str, str]:
         session_label = self.session_id
+        session_name = self.session_id
         try:
             session_label = self.plugin.session_service.get_session_log_str(
                 self.session_id, self._cfg()
             )
+            session_name = self.plugin.session_service.get_session_display_name(
+                self.session_id, self._cfg()
+            )
         except Exception:
             pass
+        return session_label, session_name
+
+    def _view_model(self) -> dict[str, Any]:
+        """单一事实视图模型：终端框线与 WebUI 卡片均由它投影生成。"""
+        import time
+
+        rep = self.rep
+        kind = self._classify()
+        has_error = self._has_error()
+        version = getattr(self.plugin, "version", None) or get_plugin_version()
+        session_label, session_name = self._session_meta()
 
         unanswered_label, unanswered_text = self._unanswered_text()
         next_label, next_text = self._next_schedule()
+
+        tone_map = {
+            "sent": "success",
+            "skipped": "info" if rep.outcome_code == "deferred" else "muted",
+            "blocked_after_gen": "warning",
+            "send_failed": "error",
+        }
+        tone = tone_map.get(kind, "error")
 
         if kind == "sent":
             icon = "✅"
@@ -470,62 +488,49 @@ class RunReportPanel:
             elif isinstance(rep.unanswered_after, int) and rep.unanswered_after > 0:
                 subtitle = f"已送达 · 第 {rep.unanswered_after} 次主动消息"
             if has_error:
-                icon, subtitle = "⚠️", "已送达 · 后续收尾环节出现异常"
+                icon, subtitle, tone = "⚠️", "已送达 · 后续收尾环节出现异常", "warning"
         elif kind == "skipped":
             icon = "⏭️"
             subtitle = "本轮跳过 · 未进入生成"
             if rep.outcome_code == "deferred":
                 icon, subtitle = "🌙", "本轮顺延 · 免打扰时段"
         elif kind == "blocked_after_gen":
-            icon = "🚫"
-            subtitle = "未投递 · 生成结果已丢弃"
+            icon, subtitle = "🚫", "未投递 · 生成结果已丢弃"
         elif kind == "send_failed":
-            icon = "❌"
-            subtitle = "投递失败 · 未送达任何平台"
+            icon, subtitle = "❌", "投递失败 · 未送达任何平台"
         else:
-            icon = "⚠️"
-            subtitle = "执行未完成 · 生成或准备阶段未通过"
+            icon, subtitle = "⚠️", "执行未完成 · 生成或准备阶段未通过"
 
-        panel.top()
-        panel.row("")
-        panel.row(_center(f"✨ Proactive Chat Plugin · {version}", panel.inner - 1))
-        panel.row(_center(f"{icon} {subtitle}", panel.inner - 1))
-        panel.row("")
-        panel.divider()
-
-        panel.row("🧾 触发概览")
-        _kv_rows(
-            panel,
-            [
-                ("📋 会话", session_label),
-                ("🎯 触发来源", self._trigger_text()),
-                ("⏱️ 本轮耗时", self._elapsed_text()),
-            ],
-        )
+        sections: list[dict[str, Any]] = [
+            {
+                "title": "🧾 触发概览",
+                "rows": [
+                    ("📋 会话", session_label),
+                    ("🎯 触发来源", self._trigger_text()),
+                    ("⏱️ 本轮耗时", self._elapsed_text()),
+                ],
+            }
+        ]
 
         if kind == "skipped":
-            panel.divider()
-            panel.row("📌 拦截详情")
-            _kv_rows(
-                panel,
-                [
-                    ("🚫 跳过原因", self._reason_text()),
-                    (unanswered_label, unanswered_text),
-                    (next_label, next_text),
-                ],
+            sections.append(
+                {
+                    "title": "📌 拦截详情",
+                    "rows": [
+                        ("🚫 跳过原因", self._reason_text()),
+                        (unanswered_label, unanswered_text),
+                        (next_label, next_text),
+                    ],
+                }
             )
         else:
-            panel.divider()
-            panel.row("📚 上下文与提示词")
             ctx_rows: list[tuple[str, str]] = []
             if rep.context_loaded:
                 ctx_rows.append(("📖 上下文", self._context_text()))
                 ctx_rows.append(("👤 生效人格", rep.persona_text or "未指定"))
             ctx_rows.append(("📝 提示模板", self._template_text()))
-            _kv_rows(panel, ctx_rows)
+            sections.append({"title": "📚 上下文与提示词", "rows": ctx_rows})
 
-            panel.divider()
-            panel.row("🤖 模型与生成")
             gen_rows: list[tuple[str, str]] = []
             if rep.model_name or rep.provider_id:
                 gen_rows.append(("🧠 模型", self._model_text()))
@@ -548,15 +553,16 @@ class RunReportPanel:
                         f"共尝试 {rep.llm_attempts} 次（失败/重试累计 {rep.failures_count} 次）",
                     )
                 )
-            _kv_rows(panel, gen_rows)
+            sections.append({"title": "🤖 模型与生成", "rows": gen_rows})
 
             if kind == "blocked_after_gen":
-                panel.divider()
-                panel.row("🚫 拦截详情")
-                _kv_rows(panel, [("🚫 拦截原因", self._reason_text())])
+                sections.append(
+                    {
+                        "title": "🚫 拦截详情",
+                        "rows": [("🚫 拦截原因", self._reason_text())],
+                    }
+                )
             if kind in {"sent", "send_failed"}:
-                panel.divider()
-                panel.row("📦 投递结果")
                 delivery_rows: list[tuple[str, str]] = []
                 if rep.sent:
                     seg_text = f"✅ 送达 {rep.segment_count} 批"
@@ -576,19 +582,21 @@ class RunReportPanel:
                 preview = _one_line(preview_src)
                 if preview:
                     delivery_rows.append(("💬 内容预览", preview))
-                _kv_rows(panel, delivery_rows)
+                sections.append({"title": "📦 投递结果", "rows": delivery_rows})
 
             if has_error:
-                panel.divider()
-                panel.row("🚨 异常详情" if rep.sent else "🚨 失败详情")
                 err_rows = [
                     ("❗ 异常原因" if rep.sent else "❗ 失败原因", self._reason_text())
                 ]
                 if rep.detail_text and rep.detail_text not in err_rows[0][1]:
                     err_rows.append(("📝 补充说明", rep.detail_text))
-                _kv_rows(panel, err_rows)
+                sections.append(
+                    {
+                        "title": "🚨 异常详情" if rep.sent else "🚨 失败详情",
+                        "rows": err_rows,
+                    }
+                )
 
-            panel.divider()
             tail_rows: list[tuple[str, str]] = []
             if rep.sent:
                 tail_rows.append(("🗂️ 历史存档", self._archive_text()))
@@ -598,32 +606,190 @@ class RunReportPanel:
             if rep.independent_restored_job:
                 tail_rows.append(("🔄 普通排期", "已恢复被独立触发暂缓的原普通任务"))
             tail_rows.append((next_label, next_text))
-            _kv_rows(panel, tail_rows)
+            sections.append({"title": "", "rows": tail_rows})
 
-        panel.divider()
         if kind == "sent":
             if has_error:
-                status = "消息已送达，但收尾环节出现异常（见上方异常详情）"
+                footer = "消息已送达，但收尾环节出现异常（见上方异常详情）"
             elif rep.archive_status in {"unverified", "failed"}:
-                status = "消息已送达，但历史存档未完全确认（见上方）"
+                footer = "消息已送达，但历史存档未完全确认（见上方）"
             else:
-                status = "本轮主动消息已送达，收尾与重排已落定 ✨"
+                footer = "本轮主动消息已送达，收尾与重排已落定 ✨"
         elif kind == "skipped":
-            status = "按策略正常拦截本轮，无模型调用与投递开销 ✨"
+            footer = "按策略正常拦截本轮，无模型调用与投递开销 ✨"
         elif kind == "blocked_after_gen":
-            status = "本轮内容已安全拦截，未发送给用户也未污染历史记录"
+            footer = "本轮内容已安全拦截，未发送给用户也未污染历史记录"
         elif kind == "send_failed":
-            status = "投递未能送达平台，详情见上方 WARNING/ERROR"
+            footer = "投递未能送达平台，详情见上方 WARNING/ERROR"
         else:
-            status = "本轮未能生成有效结果，详情见上方原因与日志"
-        panel.row(f"状态：{status}")
+            footer = "本轮未能生成有效结果，详情见上方原因与日志"
+
+        started = float(rep.started_mono or 0.0)
+        finished = float(rep.finished_mono or 0.0) or time.monotonic()
+        duration_total = max(0.0, finished - started) if started else 0.0
+        gen_seconds = 0.0
+        deliv_seconds = 0.0
+        if (
+            rep.delivery_reached
+            and float(rep.deliver_started_mono or 0.0) > started > 0
+        ):
+            gen_seconds = max(0.0, float(rep.deliver_started_mono) - started)
+            if float(rep.deliver_finished_mono or 0.0) >= float(
+                rep.deliver_started_mono
+            ):
+                deliv_seconds = max(
+                    0.0,
+                    float(rep.deliver_finished_mono) - float(rep.deliver_started_mono),
+                )
+        elif started and rep.last_stage:
+            last_idx = (
+                list(_STAGE_LABELS).index(rep.last_stage)
+                if rep.last_stage in _STAGE_LABELS
+                else -1
+            )
+            deliv_idx = list(_STAGE_LABELS).index("deliver_stage")
+            gen_seconds = (
+                duration_total if (last_idx >= 0 and last_idx < deliv_idx) else 0.0
+            )
+
+        try:
+            current_unanswered = self._payload().get("unanswered_count")
+            if current_unanswered is not None:
+                current_unanswered = int(current_unanswered)
+        except (TypeError, ValueError):
+            current_unanswered = rep.unanswered_after
+
+        preview_src = rep.delivered_text or (
+            getattr(self.ctx.outcome, "text", "") if self.ctx else ""
+        )
+
+        ui = {
+            "gen_seconds": round(gen_seconds, 2),
+            "deliver_seconds": round(deliv_seconds, 2),
+            "stop_stage_label": _STAGE_LABELS.get(rep.last_stage, rep.last_stage)
+            if (rep.last_stage and kind != "sent" and kind != "send_failed")
+            else "",
+            "reason_text": self._reason_text() if kind != "sent" or has_error else "",
+            "reason_detail": rep.detail_text or "",
+            "persona_text": rep.persona_text or "",
+            "context_loaded": bool(rep.context_loaded),
+            "context_mode": rep.context_mode_label or "默认",
+            "history_count": int(rep.history_count or 0),
+            "history_injected": bool(rep.history_injected),
+            "platform_injected": int(rep.platform_injected or 0),
+            "platform_records": int(rep.platform_records or 0),
+            "context_tags": (["新对话"] if rep.new_conversation else [])
+            + (["已裁剪"] if rep.trimmed else []),
+            "template_name": rep.template_name or "",
+            "template_source": rep.template_source or "",
+            "template_weight": rep.template_weight,
+            "model_name": rep.model_name or "",
+            "provider_id": rep.provider_id or "",
+            "fallback_index": int(rep.fallback_index or 0),
+            "failures_count": int(rep.failures_count or 0),
+            "llm_attempts": int(rep.llm_attempts or 0),
+            "gen_mode": rep.gen_mode or "",
+            "gen_mode_text": self._gen_mode_text()
+            if (rep.gen_mode or rep.llm_attempts)
+            else "",
+            "tool_names": list(rep.tool_names or []),
+            "generated_chars": int(
+                rep.generated_chars
+                or (
+                    len(str(getattr(self.ctx.outcome, "text", "") or ""))
+                    if self.ctx and getattr(self.ctx, "outcome", None)
+                    else 0
+                )
+            ),
+            "chain_components": int(rep.chain_components or 0),
+            "segment_count": int(rep.segment_count or 0),
+            "text_segment_count": int(rep.text_segment_count or 0),
+            "segmented": bool(rep.segmented),
+            "media_summary": format_media_summary(rep.media_sent),
+            "voice_sent": bool(rep.voice_sent),
+            "tts_requested": bool(rep.tts_requested or rep.tts_skipped),
+            "media_degraded": int(rep.media_degraded or 0),
+            "dropped_count": int(rep.dropped_count or 0),
+            "via_core_fallback": bool(rep.via_core_fallback),
+            "preview": _one_line(preview_src),
+            "archive_status": rep.archive_status or "",
+            "archive_text": self._archive_text() if rep.sent else "",
+            "unanswered_before": rep.unanswered_before,
+            "unanswered_current": current_unanswered,
+            "unanswered_independent_reset": bool(
+                self._is_independent() and rep.sent and current_unanswered == 0
+            ),
+            "next_label": next_label.lstrip("📅 "),
+            "next_text": next_text,
+            "independent_restored_job": bool(rep.independent_restored_job),
+        }
+
+        return {
+            "title": f"✨ Proactive Chat Plugin · {version}",
+            "icon": icon,
+            "subtitle": subtitle,
+            "tone": tone,
+            "sections": sections,
+            "footer": footer,
+            "session_label": session_label,
+            "session_name": session_name,
+            "meta": {
+                "outcome": kind,
+                "trigger": str(
+                    getattr(rep.trigger, "value", rep.trigger or "schedule")
+                ),
+                "outcome_code": rep.outcome_code or rep.abort_reason or "",
+                "reason_text": ui["reason_text"],
+                "sent": bool(rep.sent),
+                "duration_seconds": round(duration_total, 2) if started else 0.0,
+                "model_name": rep.model_name or "",
+                "fallback_index": int(rep.fallback_index or 0),
+                "failures_count": int(rep.failures_count or 0),
+                "llm_attempts": int(rep.llm_attempts or 0),
+                "template_name": rep.template_name or "",
+                "template_source": rep.template_source or "",
+                "archive_status": rep.archive_status or "",
+                "ui": ui,
+            },
+        }
+
+    def build(self, width: int = 60, model: dict[str, Any] | None = None) -> list[str]:
+        model = model or self._view_model()
+        panel = _PanelBuilder(width)
+        panel.top()
+        panel.row("")
+        panel.row(_center(model["title"], panel.inner - 1))
+        panel.row(_center(f"{model['icon']} {model['subtitle']}", panel.inner - 1))
+        panel.row("")
+        panel.divider()
+
+        for idx, section in enumerate(model["sections"]):
+            if idx > 0:
+                panel.divider()
+            if section["title"]:
+                panel.row(section["title"])
+            _kv_rows(panel, section["rows"])
+
+        panel.divider()
+        panel.row(f"状态：{model['footer']}")
         panel.bottom()
         return panel.lines
 
     def print_summary(self) -> None:
         # 前置换行让 AstrBot 日志前缀单独占上一行，框线全部从第 0 列对齐；
         # 单次 logger.info 输出整框，避免并发会话报表逐行交错。
-        logger.info("\n" + "\n".join(self.build()))
+        model = self._view_model()
+        lines = self.build(model=model)
+        logger.info("\n" + "\n".join(lines))
+        from ..console.log_center import publish_card_to_plugin
+
+        publish_card_to_plugin(
+            self.plugin,
+            kind="run_report",
+            raw_text="\n".join(lines),
+            session_id=self.session_id,
+            **model,
+        )
 
 
 def print_run_report(plugin: Any, source: Any, session_id: str = "") -> None:
@@ -648,9 +814,45 @@ def build_mini_card(
     return panel.lines
 
 
-def print_mini_card(title: str, rows: list[tuple[str, str]], width: int = 60) -> None:
+def print_mini_card(
+    title: str,
+    rows: list[tuple[str, str]],
+    width: int = 60,
+    session_id: str = "",
+    plugin: Any = None,
+) -> None:
     """打印紧凑卡片：前置换行避免日志时间前缀顶歪第一行框线。"""
-    logger.info("\n" + "\n".join(build_mini_card(title, rows, width=width)))
+    lines = build_mini_card(title, rows, width=width)
+    logger.info("\n" + "\n".join(lines))
+    if plugin is None:
+        return
+    session_label = ""
+    session_name = ""
+    if session_id:
+        try:
+            session_label = plugin.session_service.get_session_log_str(session_id)
+            session_name = plugin.session_service.get_session_display_name(session_id)
+        except Exception:
+            pass
+    from ..console.log_center import publish_card_to_plugin
+
+    publish_card_to_plugin(
+        plugin,
+        kind="mini_card",
+        title=title,
+        subtitle=rows[1][1] if len(rows) > 1 else (rows[0][1] if rows else ""),
+        icon="📌",
+        tone="primary",
+        sections=[{"title": "", "rows": [list(r) for r in rows]}],
+        raw_text="\n".join(lines),
+        session_id=session_id,
+        session_label=session_label,
+        session_name=session_name,
+        meta={
+            "summary": _one_line(rows[1][1]) if len(rows) > 1 else "",
+            "fields": [{"key": str(k), "value": str(v)} for k, v in rows],
+        },
+    )
 
 
 __all__ = [

@@ -189,6 +189,8 @@ class SmartTemplateService:
                         f"{len(pool)} 个候选 · 命中第 {index} 号 · {elapsed:.2f}s",
                     ),
                 ],
+                session_id=session_id,
+                plugin=self.plugin,
             )
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[主动消息] 打印模板智能抽选卡片失败喵: {e}")

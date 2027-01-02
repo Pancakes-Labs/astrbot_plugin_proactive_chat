@@ -37,8 +37,14 @@ class LifecycleService:
         启动汇总大屏（待外围服务与任务恢复均落定后仅打印一次）。
         """
         plugin = self.plugin
+        log_center = getattr(plugin, "log_center", None)
+        if log_center is not None:
+            try:
+                log_center.start()
+            except Exception as e:
+                logger.debug(f"[主动消息] 日志中心启动失败喵: {e}")
         try:
-            print_banner()
+            print_banner(plugin)
         except Exception as e:
             logger.debug(f"[主动消息] 启动横幅打印失败喵: {e}")
 
@@ -543,3 +549,10 @@ class LifecycleService:
                     print_stop_summary(plugin)
                 except Exception as e:
                     logger.debug(f"[主动消息] 停止汇总大屏打印失败喵: {e}")
+
+            log_center = getattr(plugin, "log_center", None)
+            if log_center is not None:
+                try:
+                    log_center.close()
+                except Exception as e:
+                    logger.debug(f"[主动消息] 日志中心关闭失败喵: {e}")

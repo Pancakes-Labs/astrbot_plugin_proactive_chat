@@ -158,6 +158,17 @@ function ensureGlobalWs() {
                 __lastPongAt = Date.now();
                 return;
             }
+            // 日志中心走独立增量事件通道，不并入全量状态刷新避免触发无关重渲染。
+            if (msg.type === 'log_event' || msg.type === 'log_center_cleared') {
+                try {
+                    window.dispatchEvent(new CustomEvent('proactive:log-ws', {
+                        detail: { type: msg.type, data: msg.data || null },
+                    }));
+                } catch (e) {
+                    // 自定义事件不可用时静默忽略。
+                }
+                return;
+            }
             // 仅处理后端定义的两类数据推送消息，其余消息类型忽略。
             if (msg.type === 'full_update' || msg.type === 'update') {
                 // reason 在后端消息顶层，必须并回 data：
