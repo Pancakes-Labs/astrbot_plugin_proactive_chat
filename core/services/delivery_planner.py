@@ -274,14 +274,14 @@ class DeliveryPlanner:
         components, dropped, downgraded = self.sanitize_components(decorated, settings)
         plan.dropped = dropped
         if dropped:
-            logger.info(
+            logger.debug(
                 f"[主动消息] 已剥离 {len(dropped)} 个不可投递组件喵："
                 + "、".join(
                     f"{item.get('component')}({item.get('reason')})" for item in dropped
                 )
             )
         if downgraded:
-            logger.info(f"[主动消息] {downgraded} 个未知组件已转为文本占位喵。")
+            logger.debug(f"[主动消息] {downgraded} 个未知组件已转为文本占位喵。")
         if not components:
             # 这里是因为组件全被策略剥离，属于生成内容不可投递，
             # 与钩子主动清空不同，调用方应视为本轮失败。
@@ -340,7 +340,6 @@ class DeliveryPlanner:
             and bool(plan.visible_text)
             and not has_record
         )
-
         if not plan.batches:
             plan.warnings.append("no_batch")
         return plan
@@ -378,7 +377,7 @@ class DeliveryPlanner:
         items, replaced = degraded_components(components)
         if replaced:
             plan.warnings.append(f"media_disabled_downgraded:{replaced}")
-            logger.info(
+            logger.debug(
                 f"[主动消息] 富媒体发送已关闭，{replaced} 个媒体组件已降级为文本占位喵。"
             )
         result: list = []
