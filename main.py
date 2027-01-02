@@ -17,6 +17,7 @@ from astrbot.core.config.astrbot_config import AstrBotConfig
 
 from .core.adapters.event_handlers import EventHandlers
 from .core.commands.plugin_command_service import PluginCommandService
+from .core.console.log_center import LogCenter
 from .core.console.runtime_server import WebConsoleServer
 from .core.domain.domain_enums import TriggerSource
 from .core.pipeline.flow_orchestrator import FlowOrchestrator
@@ -102,6 +103,9 @@ class ProactiveChatPlugin(star.Star):
 
         # 会话差异配置管理器
         self.session_override_manager = OverrideStore(self.data_dir)
+
+        # 日志中心（生命周期在 initialize 启动、terminate 末尾关闭）
+        self.log_center = LogCenter(self, self.data_dir)
 
         # 通知中心与 Web 控制台
         self.notification_center = NotificationCenter(self)
