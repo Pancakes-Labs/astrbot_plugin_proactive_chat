@@ -230,7 +230,7 @@ class SenderService:
             logger.error(f"[主动消息] 派发装饰钩子失败喵: {e}")
 
         if stopped or self._safe_is_stopped(event):
-            logger.info(
+            logger.debug(
                 "[主动消息] 装饰钩子终止了事件传播，已放弃本次主动消息的发送喵。"
             )
             return [], False
@@ -575,6 +575,7 @@ class SenderService:
         initial_chain: list | None = None,
         report: DeliveryReport | None = None,
         outcome: Any = None,
+        silent: bool = False,
     ) -> bool:
         """发送主动消息（富媒体 + TTS + 分段）。
 
@@ -585,9 +586,10 @@ class SenderService:
         供 RECORD 阶段在无文本轮次写入对话历史。
         """
         plugin = self.plugin
+        log = logger.debug if silent else logger.info
         session_config = plugin.config_service.get_session_config(session_id)
         if not session_config:
-            logger.info(
+            log(
                 f"[主动消息] 无法获取会话配置，跳过 {plugin.session_service.get_session_log_str(session_id)} 的消息发送喵。"
             )
             return False
@@ -595,7 +597,7 @@ class SenderService:
         if event is None:
             event = self.build_proactive_event(session_id)
 
-        logger.info(
+        log(
             f"[主动消息] 开始发送 {plugin.session_service.get_session_log_str(session_id, session_config)} 的主动消息喵。"
         )
 
@@ -622,18 +624,20 @@ class SenderService:
         if report is not None:
             report.stopped_by_hook = plan.blocked_reason == "stopped_by_hook"
             report.sent = False
+            report.metadata["plan_blocked_reason"] = str(plan.blocked_reason or "")
+            report.metadata["tts_requested"] = bool(plan.tts_requested)
             if plan.warnings:
                 report.metadata.setdefault("plan_warnings", list(plan.warnings))
 
         # 装饰钩子主动清空了结果：旧行为是安静跳过，这里保持等价。
         # 不能当成发送失败，否则会把一次成功的生成误判为失败并重调度。
         if plan.blocked_reason == "decorated_chain_empty":
-            logger.info("[主动消息] 装饰后消息链为空，本次不发送任何内容喵。")
+            log("[主动消息] 装饰后消息链为空，本次不发送任何内容喵。")
             self._clear_event_result(event)
             return True
 
         if plan.blocked_reason == "stopped_by_hook":
-            logger.info("[主动消息] 装饰钩子终止了事件传播，已放弃本次发送喵。")
+            log("[主动消息] 装饰钩子终止了事件传播，已放弃本次发送喵。")
 
         # 组件被策略全部剥离：没有可投递内容，按未送达处理但不重发。
         if plan.blocked_reason == "no_sendable_component":
@@ -720,7 +724,7 @@ class SenderService:
         # 群聊独立主动消息计时器不受群聊活跃影响，不在这里重置。
         if is_group_umo(session_id):
             await plugin.scheduler_service.reset_group_silence_timer(session_id)
-            logger.info(
+            log(
                 f"[主动消息] Bot主动消息已发送，已重置 {plugin.session_service.get_session_log_str(session_id, session_config)} 的沉默倒计时喵。"
             )
         return True
