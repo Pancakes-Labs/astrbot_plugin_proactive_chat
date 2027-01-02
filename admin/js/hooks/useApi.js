@@ -78,6 +78,33 @@
         exportPrompts: () => HttpUtil.get('/api/prompts/export'),
         importPrompts: (payload) => HttpUtil.post('/api/prompts/import', payload),
         resetPrompts: () => HttpUtil.post('/api/prompts/reset', {}),
+
+        // 日志中心接口
+        getLogsSnapshot: () => HttpUtil.get('/api/logs'),
+        getLogsContext: (startTs, endTs, sessionId) => {
+            const params = new URLSearchParams({ start_ts: String(startTs), end_ts: String(endTs) });
+            if (sessionId) params.set('session_id', sessionId);
+            return HttpUtil.get(`/api/logs/context?${params.toString()}`);
+        },
+        clearLogs: () => HttpUtil.del('/api/logs'),
+        downloadLogsExport: async (desensitize) => {
+            const url = `/api/logs/export${desensitize ? '?desensitize=true' : ''}`;
+            const res = await fetch(url, {
+                method: 'GET',
+                headers: window.AuthUtil.withAuthHeaders({}),
+            });
+            if (!res.ok) throw new Error('导出日志失败');
+            const blob = await res.blob();
+            const blobUrl = URL.createObjectURL(blob);
+            const link = document.createElement('a');
+            link.href = blobUrl;
+            link.download = `proactive-chat-logs-${Date.now()}.ndjson`;
+            document.body.appendChild(link);
+            link.click();
+            document.body.removeChild(link);
+            setTimeout(() => URL.revokeObjectURL(blobUrl), 5000);
+            return true;
+        },
     });
 
     // 兼容旧调用点：useApi() 直接返回同一个冻结对象，不再创建 Hook 内部状态。
