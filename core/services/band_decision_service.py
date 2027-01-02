@@ -517,7 +517,12 @@ class BandDecisionService:
                 ("🧠 决策模型", f"{model_text} · {elapsed:.2f}s"),
                 ("📅 排期结果", applied_text),
             ]
-            print_mini_card("调度档位决策", rows)
+            print_mini_card(
+                "调度档位决策",
+                rows,
+                session_id=session_id,
+                plugin=self.plugin,
+            )
         except Exception as e:  # noqa: BLE001
             logger.debug(f"[主动消息] 打印档位决策卡片失败喵: {e}")
 
