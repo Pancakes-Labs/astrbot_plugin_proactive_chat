@@ -11,6 +11,7 @@ from typing import Any
 from astrbot.api import logger
 
 from ...domain.domain_enums import HookPoint, StageResult
+from ...domain.media_policy import text_of
 from ...pipeline.stage_protocol import BaseStage
 from ...services.tool_loop_service import SUPPRESSED
 
@@ -43,6 +44,7 @@ class ToolLoopStage(BaseStage):
             return StageResult.CONTINUE
 
         trace: dict = {}
+        ctx.report.llm_attempts += 1
         outcome = await service.generate(
             session_id=ctx.session_id,
             session_config=session_config,
@@ -55,11 +57,14 @@ class ToolLoopStage(BaseStage):
             trace=trace,
         )
         if outcome is SUPPRESSED:
-            logger.info("[主动消息] 本轮内容被钩子抑制，结束本次主动消息喵。")
+            ctx.report.outcome_code = "suppressed_by_hook"
+            logger.debug("[主动消息] 本轮内容被钩子抑制，结束本次主动消息喵。")
             ctx.abort("suppressed_by_hook")
             return StageResult.STOP
 
         if outcome is None:
+            ctx.report.gen_mode = "tool_loop_fallback"
+            ctx.report.detail_text = str(trace.get("error") or "")
             logger.debug("[主动消息] 工具循环未产出，交由单轮生成兜底喵。")
             return StageResult.CONTINUE
 
@@ -69,7 +74,25 @@ class ToolLoopStage(BaseStage):
             outcome.final_user_prompt = final_user_prompt
         outcome.provider_id = str(trace.get("provider_id") or "")
         ctx.outcome = outcome
-        logger.info(
+        rep = ctx.report
+        rep.gen_mode = "tool_loop"
+        rep.provider_id = str(outcome.provider_id or trace.get("provider_id") or "")
+        rep.model_name = str(outcome.model or trace.get("model") or "")
+        rep.fallback_index = int(
+            outcome.fallback_index or trace.get("fallback_index") or 0
+        )
+        rep.failures_count = len(outcome.failures or trace.get("failures") or [])
+        rep.tool_calls_count = len(outcome.tool_calls)
+        rep.tool_rounds = int(getattr(outcome, "tool_rounds", 0) or 0)
+        rep.tool_names = [
+            str(getattr(record, "name", "") or "-")
+            for record in list(outcome.tool_calls or [])
+        ]
+        rep.generated_chars = len(outcome.text) or sum(
+            len(text_of(comp)) for comp in (outcome.chain or [])
+        )
+        rep.chain_components = len(outcome.chain)
+        logger.debug(
             f"[主动消息] 链式工具调用已产出喵：工具调用 {len(outcome.tool_calls)} 条，"
             f"正文 {len(outcome.text)} 字，组件 {len(outcome.chain)} 个。"
         )

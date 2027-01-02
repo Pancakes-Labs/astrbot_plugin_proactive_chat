@@ -61,6 +61,7 @@ class DeliberateStage(BaseStage):
         trace: dict = {}
 
         for attempt in range(self.MAX_EMPTY_RETRIES + 1):
+            ctx.report.llm_attempts += 1
             # trace 由调用链就地回填实际使用的 Provider / 模型 / 回退位置。
             trace = {}
             (
@@ -89,6 +90,9 @@ class DeliberateStage(BaseStage):
                 reason = (
                     "empty_response" if trace.get("empty_response") else "llm_failed"
                 )
+                if trace.get("abort_kind"):
+                    reason = trace["abort_kind"]
+                ctx.report.outcome_code = reason
                 ctx.abort(reason)
                 return StageResult.RESCHEDULE
 
@@ -114,6 +118,7 @@ class DeliberateStage(BaseStage):
                 logger.warning("[主动消息] LLM 返回空内容，原地重试一次喵。")
                 continue
 
+            ctx.report.outcome_code = "empty_response"
             ctx.abort("empty_response")
             return StageResult.RESCHEDULE
 
@@ -137,6 +142,17 @@ class DeliberateStage(BaseStage):
                     source=self.name,
                 )
             )
+
+        rep = ctx.report
+        rep.gen_mode = (
+            "tool_loop_fallback" if rep.gen_mode == "tool_loop_fallback" else "single"
+        )
+        rep.model_name = str(ctx.outcome.model or trace.get("model") or "")
+        rep.provider_id = str(ctx.outcome.provider_id or trace.get("provider_id") or "")
+        rep.fallback_index = int(ctx.outcome.fallback_index or 0)
+        rep.failures_count = len(ctx.outcome.failures or trace.get("failures") or [])
+        rep.generated_chars = len(ctx.outcome.text)
+        rep.chain_components = len(ctx.outcome.chain)
         return StageResult.CONTINUE
 
 
