@@ -137,6 +137,26 @@ function App() {
 
     const wsConnected = useWebSocket(handleRealtimeData);
 
+    // 全局监听日志中心的实时事件：不在日志页时累计 ERROR 红点，切到日志页自动清零。
+    React.useEffect(() => {
+        const onLogWs = (event) => {
+            const detail = event.detail || {};
+            if (detail.type !== 'log_event' || !detail.data) return;
+            const item = detail.data;
+            if (item.level === 'ERROR' && state.currentView !== 'logs') {
+                dispatch({ type: 'INCREMENT_LOG_UNREAD' });
+            }
+        };
+        window.addEventListener('proactive:log-ws', onLogWs);
+        return () => window.removeEventListener('proactive:log-ws', onLogWs);
+    }, [state.currentView, dispatch]);
+
+    React.useEffect(() => {
+        if (state.currentView === 'logs' && state.logUnreadErrorCount) {
+            dispatch({ type: 'RESET_LOG_UNREAD' });
+        }
+    }, [state.currentView, state.logUnreadErrorCount, dispatch]);
+
     React.useEffect(() => {
         wsConnectedRef.current = Boolean(wsConnected);
     }, [wsConnected]);
@@ -210,6 +230,8 @@ function App() {
                 return <TasksView onRefresh={loadAll} />;
             case 'notifications':
                 return <NotificationsView onRefresh={loadAll} />;
+            case 'logs':
+                return <LogsView wsConnected={wsConnected} />;
             case 'docs':
                 return <MarkdownDocsView />;
             default:
@@ -278,7 +300,7 @@ function App() {
             />
             <div className="main-wrapper">
                 <Header currentView={state.currentView} wsConnected={wsConnected} />
-                <div className={`main-content ${state.currentView === 'config' ? 'is-config-view' : ''}`} ref={mainContentRef}>
+                <div className={`main-content ${state.currentView === 'config' ? 'is-config-view' : state.currentView === 'logs' ? 'is-logs-view' : ''}`} ref={mainContentRef}>
                     {/* 顶部错误条统一展示最近一次加载 / 操作失败的消息。 */}
                     {state.error ? <div className="card app-error-card">错误：{state.error}</div> : null}
                     {/* 错误边界包住视图本体，单页异常只会替换这一块内容。 */}
