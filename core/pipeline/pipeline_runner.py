@@ -59,21 +59,27 @@ class PipelineRunner:
     async def run(self, ctx: ProactiveContext) -> ProactiveContext:
         """执行整条流水线。"""
         for stage in self._hooks.ordered_stages():
+            stage_name = str(getattr(stage, "name", "unknown"))
+            hook = getattr(stage, "hook", None)
+            ctx.report.last_stage = stage_name
+            ctx.report.last_hook = str(getattr(hook, "value", "") or "")
             try:
                 result = await stage.run(ctx)
             except Exception as e:  # 单阶段异常不应击穿整条链路
-                logger.error(
-                    f"[主动消息] 流水线阶段 {getattr(stage, 'name', 'unknown')} 执行失败喵: {e}"
-                )
+                ctx.report.stage_exit = "exception"
+                ctx.report.abort_reason = ctx.abort_reason or f"{type(e).__name__}: {e}"
+                logger.error(f"[主动消息] 流水线阶段 {stage_name} 执行失败喵: {e}")
                 if self._on_abort:
                     await self._on_abort(ctx, e)
                 break
 
             if result is StageResult.CONTINUE:
+                ctx.report.stage_exit = "continue"
                 continue
 
+            ctx.report.stage_exit = str(getattr(result, "value", "") or "")
             if result is StageResult.STOP:
-                handler = self._on_stop.get(getattr(stage, "hook", None))
+                handler = self._on_stop.get(hook)
                 if handler:
                     await handler(ctx)
                 break

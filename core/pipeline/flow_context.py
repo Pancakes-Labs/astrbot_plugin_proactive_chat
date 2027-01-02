@@ -29,4 +29,9 @@ def build_context(
     ctx.config = SessionConfig.from_dict(config)
     ctx.unanswered_count = unanswered_count
     ctx.started_at = time.time()
+    ctx.report.session_id = session_id
+    ctx.report.trigger = trigger
+    ctx.report.started_mono = time.monotonic()
+    ctx.report.unanswered_before = int(unanswered_count or 0)
+    ctx.report.defer_print = trigger is TriggerSource.GROUP_INDEPENDENT
     return ctx
