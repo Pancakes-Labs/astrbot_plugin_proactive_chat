@@ -12,6 +12,7 @@ const SIDEBAR_MENUS = [
     { key: 'tasks', label: '任务管理', icon: '📋' },
     { key: 'prompts', label: '提示词管理', icon: '❤️' },
     { key: 'notifications', label: '通知中心', icon: '🔔' },
+    { key: 'logs', label: '日志中心', icon: '🧾' },
     { key: 'docs', label: '文档浏览', icon: '📚' },
     { key: 'config', label: '配置管理', icon: '⚙️' },
 ];
@@ -116,8 +117,14 @@ function Sidebar({ currentView, onChange }) {
 
             <Box sx={{ flex: 1, mt: 4 }} className="sidebar-menu">
                 {menus.map((item) => {
-                    const showUnreadBadge = item.key === 'notifications' && unreadNotificationCount > 0;
-                    const unreadBadgeText = unreadNotificationCount > 99 ? '99+' : String(unreadNotificationCount);
+                    const logUnread = Math.max(0, Number(state.logUnreadErrorCount || 0));
+                    const badgeCount = item.key === 'notifications'
+                        ? unreadNotificationCount
+                        : item.key === 'logs' && currentView !== 'logs'
+                            ? logUnread
+                            : 0;
+                    const showUnreadBadge = badgeCount > 0;
+                    const unreadBadgeText = badgeCount > 99 ? '99+' : String(badgeCount);
                     return (
                         <button
                             key={item.key}
@@ -132,7 +139,7 @@ function Sidebar({ currentView, onChange }) {
                                 {item.label}
                             </Typography>
                             {showUnreadBadge ? (
-                                <span className="sidebar-notification-badge" aria-label={`未读通知 ${unreadNotificationCount} 条`}>
+                                <span className="sidebar-notification-badge" aria-label={`未读提醒 ${badgeCount} 条`}>
                                     {unreadBadgeText}
                                 </span>
                             ) : null}
