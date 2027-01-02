@@ -45,14 +45,16 @@ class ReviewStage(BaseStage):
             < start_state.get("unanswered_count", 0)
         )
         if has_new_message:
-            logger.info(
+            ctx.report.outcome_code = "new_message_during_generation"
+            logger.debug(
                 "[主动消息] 检测到用户在LLM生成期间发送了新消息，丢弃本次主动消息喵。"
             )
             ctx.abort("new_message_during_generation")
             return StageResult.STOP
 
         if getattr(plugin, "_terminating", False):
-            logger.info("[主动消息] 插件正在终止，丢弃本次已生成的主动消息喵。")
+            ctx.report.outcome_code = "terminating"
+            logger.debug("[主动消息] 插件正在终止，丢弃本次已生成的主动消息喵。")
             ctx.abort("terminating")
             return StageResult.STOP
 

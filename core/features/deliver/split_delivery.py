@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import time
 from typing import Any
 
 from astrbot.api import logger
@@ -24,10 +25,19 @@ class DeliverStage(BaseStage):
 
     async def handle(self, ctx) -> StageResult:
         """投递主动消息；发送失败时不存档、不计数，直接重调度。"""
+        try:
+            return await self._run_delivery(ctx)
+        finally:
+            ctx.report.deliver_finished_mono = time.monotonic()
+
+    async def _run_delivery(self, ctx) -> StageResult:
         plugin = self.orchestrator.plugin
         session_id = ctx.session_id
         outcome = ctx.outcome
+        ctx.report.deliver_started_mono = time.monotonic()
+        ctx.report.delivery_reached = True
         if outcome is None or not outcome.has_content:
+            ctx.report.outcome_code = "missing_outcome"
             logger.warning("[主动消息] 投递阶段缺少生成结果，放弃本次主动消息喵。")
             ctx.abort("missing_outcome")
             return StageResult.RESCHEDULE
@@ -42,10 +52,28 @@ class DeliverStage(BaseStage):
                 initial_chain=outcome.chain,
                 report=report,
                 outcome=outcome,
+                silent=True,
             )
             is True
         )
+        rep = ctx.report
+        rep.sent = bool(report.sent)
+        rep.segment_count = int(report.segment_count or 0)
+        rep.text_segment_count = int(report.text_segment_count or 0)
+        rep.segmented = bool(report.segmented)
+        rep.voice_sent = bool(report.voice_sent)
+        rep.tts_skipped = bool(report.tts_skipped)
+        rep.media_sent = dict(report.media_sent or {})
+        rep.media_degraded = int(report.media_degraded or 0)
+        rep.dropped_count = len(report.dropped_components or [])
+        rep.delivered_text = str(report.delivered_text or "")
+        rep.plan_blocked_reason = str(report.metadata.get("plan_blocked_reason") or "")
+        rep.tts_requested = bool(report.metadata.get("tts_requested", False))
+        rep.via_core_fallback = bool(
+            getattr(ctx.event, "proactive_core_fallback", False)
+        )
         if not sent_ok:
+            rep.outcome_code = "send_failed"
             logger.warning(
                 f"[主动消息] {plugin.session_service.get_session_log_str(session_id)} 的本次主动消息未能送达，已跳过存档与计数并重新调度喵。"
             )
@@ -54,10 +82,12 @@ class DeliverStage(BaseStage):
         # 返回成功但没有实际送出任何内容（例如装饰钩子清空了消息链）：
         # 既不存档也不计数，保持旧实现的「静默跳过」语义。
         if not report.sent:
-            logger.info(
+            rep.outcome_code = rep.plan_blocked_reason or "empty_delivery"
+            logger.debug(
                 f"[主动消息] {plugin.session_service.get_session_log_str(session_id)} 的本次主动消息未实际送出内容，跳过存档与计数喵。"
             )
             return StageResult.STOP
+        rep.outcome_code = "sent"
         return StageResult.CONTINUE
 
 
