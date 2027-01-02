@@ -159,7 +159,7 @@ def build_banner_lines() -> list[str]:
 
     caption_lines = [
         f"Proactive Chat Plugin  ·  {version}",
-        "主动消息插件 · 私聊 / 群聊 / 持久化调度",
+        "主动消息插件 · 💖 让你的 Bot 拥有主动关怀的灵魂",
         f"Copyright © {copyright_years}",
         "DBJD-CR & 🥞Pancakes-Labs. All Rights Reserved.",
     ]
@@ -188,10 +188,33 @@ def build_banner_lines() -> list[str]:
     return lines
 
 
-def print_banner() -> None:
-    """打印 Pancakes-Labs 启动横幅。"""
-    for line in build_banner_lines():
+def print_banner(plugin: Any = None) -> None:
+    """打印 Pancakes-Labs 启动横幅；可选同步发布到 WebUI 日志中心。"""
+    lines = build_banner_lines()
+    for line in lines:
         logger.info(_paint_bold_cyan(line))
+    if plugin is not None:
+        from ..core.console.log_center import publish_card_to_plugin
+
+        publish_card_to_plugin(
+            plugin,
+            kind="banner",
+            title="🥞 Pancakes-Labs · 启动横幅",
+            subtitle=f"Proactive Chat Plugin · {get_plugin_version() or ''}",
+            icon="🥞",
+            tone="primary",
+            sections=[
+                {
+                    "title": "横幅铭文",
+                    "rows": [
+                        ("插件", "Proactive Chat Plugin · 主动消息插件"),
+                        ("作者", "DBJD-CR & 🥞Pancakes-Labs"),
+                    ],
+                }
+            ],
+            raw_text="\n".join(lines),
+            meta={"ascii_art": True},
+        )
 
 
 # ---------------------------------------------------------------------------
@@ -201,6 +224,9 @@ class _PanelBuilder:
     def __init__(self, width: int = 60) -> None:
         self.inner = max(10, width - 2)
         self.lines: list[str] = []
+        self.kv_blocks: list[list[tuple[str, str]]] = []
+        self.detail_blocks: list[tuple[str, list[tuple[str, str, str]]]] = []
+        self.footer_text: str = ""
 
     def top(self) -> None:
         self.lines.append(
@@ -234,11 +260,33 @@ class _PanelBuilder:
     def kv_rows(self, rows: list[tuple[str, str]]) -> None:
         if not rows:
             return
+        self.kv_blocks.append([(str(k), str(v)) for k, v in rows])
         key_width = max(_display_width(k) for k, _ in rows)
         value_width = max(6, self.inner - 1 - key_width - 2)
         for k, v in rows:
             short_v = _ellipsize(str(v), value_width)
             self.row(f"{_pad(k, key_width)}  {_pad(short_v, value_width)}")
+
+    def detail_rows(
+        self, title: str, rows: list[tuple[str, str, str]]
+    ) -> None:
+        """记录三列明细块（名称 / 状态 / 备注）并同步输出到终端面板。"""
+        self.detail_blocks.append(
+            (title, [(str(n), str(s), str(note)) for n, s, note in rows])
+        )
+        self.row(title)
+        if not rows:
+            return
+        all_rows = [r for _, block_rows in self.detail_blocks for r in block_rows]
+        name_width = max(_display_width(n) for n, _, _ in all_rows) if all_rows else 10
+        status_width = max(_display_width(s) for _, s, _ in all_rows) if all_rows else 8
+        note_width = max(10, self.inner - 1 - name_width - 2 - status_width - 2)
+        for name, status, note in rows:
+            self.row(
+                f"{_pad(name, name_width)}  "
+                f"{_pad(status, status_width)}  "
+                f"{_pad(_ellipsize(note, note_width), note_width)}"
+            )
 
 
 def _state_status(ok: bool | None, done_word: str = "已就绪") -> str:
@@ -346,11 +394,11 @@ class StartupSummaryPanel:
             return False
         return False
 
-    def build(self, width: int = 60) -> list[str]:
+    def build(self, width: int = 60, panel: _PanelBuilder | None = None) -> list[str]:
         plugin = self.plugin
         import time
 
-        panel = _PanelBuilder(width)
+        panel = panel or _PanelBuilder(width)
         inner = panel.inner
         version = getattr(plugin, "version", None) or get_plugin_version()
         panel.header(f"✨ Proactive Chat Plugin · {version}")
@@ -559,16 +607,18 @@ class StartupSummaryPanel:
         else:
             periph_details.append(("通知轮询服务", "⚠️ 未就绪", "轮询任务未运行", False))
 
-        # 两个明细区块共享名字列宽与状态列宽，保证状态列垂直对齐
-        all_details = sched_details + periph_details
-        name_width = max(_display_width(name) for name, _, _, _ in all_details)
-        status_width = max(
-            _display_width(s) for s in ("✅ 已就绪", "⚠️ 未就绪", "⚪ 未启用")
-        )
+        # 两个明细区块共享名字列宽与状态列宽：先登记全部明细再统一排版输出
+        sched_plain = [(n, s, note) for n, s, note, _ in sched_details]
+        periph_plain = [(n, s, note) for n, s, note, _ in periph_details]
+        all_details = sched_plain + periph_plain
+        name_width = max(_display_width(n) for n, _, _ in all_details)
+        status_width = max(_display_width(s) for _, s, _ in all_details)
         note_width = max(10, (inner - 1) - name_width - 2 - status_width - 2)
 
-        def render_details(rows: list[tuple[str, str, str, bool]]) -> None:
-            for name, status, note, _ in rows:
+        def render_group(title_txt: str, rows: list[tuple[str, str, str]]) -> None:
+            panel.detail_blocks.append((title_txt, rows))
+            panel.row(title_txt)
+            for name, status, note in rows:
                 short_note = _ellipsize(note, note_width)
                 panel.row(
                     f"{_pad(name, name_width)}  "
@@ -576,11 +626,9 @@ class StartupSummaryPanel:
                     f"{_pad(short_note, note_width)}"
                 )
 
-        panel.row("调度与计时明细")
-        render_details(sched_details)
+        render_group("调度与计时明细", sched_plain)
         panel.row("")
-        panel.row("外围服务明细")
-        render_details(periph_details)
+        render_group("外围服务明细", periph_plain)
         panel.divider()
 
         core_ok = all(ok for _, _, _, ok in sched_details)
@@ -591,13 +639,76 @@ class StartupSummaryPanel:
             status_text = "存在未就绪组件，请查看上方状态"
         else:
             status_text = "核心调度正常，部分外围组件未就绪（见上方）"
+        panel.footer_text = status_text
         panel.row(f"状态：{status_text}")
         panel.bottom()
         return panel.lines
 
     def print_summary(self) -> None:
-        for line in self.build():
+        panel = _PanelBuilder()
+        lines = self.build(panel=panel)
+        for line in lines:
             logger.info(line)
+        _publish_banner_panel(
+            self.plugin,
+            kind="startup",
+            title="🚀 启动汇总大屏",
+            subtitle="所有核心服务与外围组件启动状态一览",
+            icon="🚀",
+            tone="primary",
+            lines=lines,
+            panel=panel,
+        )
+
+
+def _publish_banner_panel(
+    plugin: Any,
+    kind: str,
+    title: str,
+    subtitle: str,
+    icon: str,
+    tone: str,
+    lines: list[str],
+    panel: _PanelBuilder,
+) -> None:
+    """发布启停汇总大屏卡片：结构化分组供 WebUI 渲染，raw_text 供复制。"""
+    from ..core.console.log_center import publish_card_to_plugin
+
+    groups: list[dict[str, Any]] = []
+    if panel.kv_blocks:
+        groups.append({
+            "title": "概要信息" if kind == "startup" else "停止明细",
+            "type": "kv",
+            "rows": [[k, v] for k, v in panel.kv_blocks[0]],
+        })
+    if len(panel.kv_blocks) > 1:
+        groups.append({
+            "title": "附加明细",
+            "type": "kv",
+            "rows": [[k, v] for k, v in panel.kv_blocks[1]],
+        })
+    for title_txt, rows in panel.detail_blocks:
+        groups.append({
+            "title": title_txt,
+            "type": "status",
+            "rows": [
+                {"name": name, "status": status, "note": note}
+                for name, status, note in rows
+            ],
+        })
+
+    publish_card_to_plugin(
+        plugin,
+        kind=kind,
+        title=title,
+        subtitle=subtitle,
+        icon=icon,
+        tone=tone,
+        sections=[],
+        footer=panel.footer_text,
+        raw_text="\n".join(lines),
+        meta={"panel_mode": False, "summary_groups": groups},
+    )
 
 
 def print_startup_summary(plugin: Any) -> None:
@@ -613,11 +724,11 @@ class StopSummaryPanel:
     def __init__(self, plugin: Any) -> None:
         self.plugin = plugin
 
-    def build(self, width: int = 60) -> list[str]:
+    def build(self, width: int = 60, panel: _PanelBuilder | None = None) -> list[str]:
         import time
 
         plugin = self.plugin
-        panel = _PanelBuilder(width)
+        panel = panel or _PanelBuilder(width)
         version = getattr(plugin, "version", None) or get_plugin_version()
         title = f"✨ Proactive Chat Plugin · {version} — 已停止"
         panel.top()
@@ -758,13 +869,26 @@ class StopSummaryPanel:
             status_text = "所有服务已安全停止，退出流程完成 ✨"
         else:
             status_text = "存在未完成回收项，请检查上方状态"
+        panel.footer_text = status_text
         panel.row(f"状态：{status_text}")
         panel.bottom()
         return panel.lines
 
     def print_summary(self) -> None:
-        for line in self.build():
+        panel = _PanelBuilder()
+        lines = self.build(panel=panel)
+        for line in lines:
             logger.info(line)
+        _publish_banner_panel(
+            self.plugin,
+            kind="stop",
+            title="🛑 停止汇总大屏",
+            subtitle="资源回收与停机明细一览",
+            icon="🛑",
+            tone="info",
+            lines=lines,
+            panel=panel,
+        )
 
 
 def print_stop_summary(plugin: Any) -> None:
