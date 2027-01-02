@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from typing import Any
 
 from astrbot.api import logger
@@ -205,6 +206,7 @@ class LlmService:
         extra_parts: list | None = None,
         scene: str = ModelScene.PROACTIVE,
         trace: dict | None = None,
+        quiet: bool = False,
     ) -> tuple[Any | None, str]:
         """统一 LLM 调用入口。
 
@@ -218,6 +220,7 @@ class LlmService:
         prepared_prompt / extra_parts 由 PROMPT 阶段预渲染后传入；
         两者为 None 时退回本服务自行拼装，保持旧的调用契约可用。
         """
+        started_mono = time.monotonic()
         plugin = self.plugin
         session_type = session_type_of(session_config)
         # 历史清洗必须在任何使用点之前完成：兜底渲染需要历史条数推导能力集。
@@ -336,12 +339,20 @@ class LlmService:
             event=event,
             model=model,
             trace=trace,
+            quiet=quiet,
         )
+        log = logger.debug if (quiet or scene == ModelScene.PROACTIVE) else logger.info
+        if trace is not None and isinstance(trace, dict):
+            trace["prompt_chars"] = len(final_user_simulation_prompt or "")
+            trace["context_count"] = len(history_messages or [])
+            trace["elapsed_seconds"] = max(0.0, time.monotonic() - started_mono)
         if llm_response_obj is None:
             # 具体原因已在 _call_with_fallback 内逐候选记录并上报。
             # 三者必须区分：钩子主动中止不是故障，记成"未找到 Provider"会误导排障。
             if trace and trace.get("aborted"):
-                logger.info("[主动消息] 请求已被前置钩子中止，重新调度喵。")
+                log("[主动消息] 请求已被前置钩子中止，重新调度喵。")
+                if trace is not None and isinstance(trace, dict):
+                    trace["abort_kind"] = "pre_hook"
             elif call_error is not None:
                 logger.warning("[主动消息] LLM 调用失败，重新调度喵。")
             else:
@@ -357,13 +368,15 @@ class LlmService:
             logger.error(f"[主动消息] 派发 LLM 后置钩子失败喵: {e}")
 
         if response_stopped:
-            logger.info("[主动消息] LLM 后置钩子终止了事件传播，放弃本次生成结果喵。")
+            log("[主动消息] LLM 后置钩子终止了事件传播，放弃本次生成结果喵。")
+            if isinstance(trace, dict):
+                trace["abort_kind"] = "post_hook"
             return None, final_user_simulation_prompt
 
         response_text = self.extract_response_text(llm_response_obj)
         if not response_text:
             if getattr(llm_response_obj, "result_chain", None):
-                logger.info("[主动消息] 生成结果无文本但有消息链，继续后续流程喵。")
+                log("[主动消息] 生成结果无文本但有消息链，继续后续流程喵。")
                 return llm_response_obj, self.resolve_final_user_prompt(
                     req, final_user_simulation_prompt
                 )
@@ -392,7 +405,7 @@ class LlmService:
         if not cleaned_text:
             # 与上面的空文本分支保持一致：文本不可用但消息链有效时继续放行。
             if getattr(llm_response_obj, "result_chain", None):
-                logger.info(
+                log(
                     "[主动消息] 文本仅含工具调用标记或对象残留，但存在消息链，继续后续流程喵。"
                 )
                 return llm_response_obj, self.resolve_final_user_prompt(
@@ -411,7 +424,7 @@ class LlmService:
             logger.debug("[主动消息] 已在生成阶段清洗掉不合规的 LLM 输出喵。")
             response_text = cleaned_text
 
-        logger.info(f"[主动消息] LLM 已生成文本喵，长度: {len(response_text)}。")
+        log(f"[主动消息] LLM 已生成文本喵，长度: {len(response_text)}。")
         if plugin.telemetry and plugin.telemetry.enabled:
             plugin._track_task(
                 asyncio.create_task(
@@ -447,6 +460,7 @@ class LlmService:
         event: Any,
         model: str | None,
         trace: dict | None,
+        quiet: bool = False,
     ) -> tuple[Any | None, Any, str, BaseException | None]:
         """按候选链依次调用 Provider，返回首个成功结果。
 
@@ -513,9 +527,11 @@ class LlmService:
                         event, req, final_user_simulation_prompt
                     )
                     if stopped:
-                        logger.info(
-                            "[主动消息] LLM 前置钩子终止了事件传播，放弃本次请求喵。"
-                        )
+                        (
+                            logger.debug
+                            if (quiet or scene == ModelScene.PROACTIVE)
+                            else logger.info
+                        )("[主动消息] LLM 前置钩子终止了事件传播，放弃本次请求喵。")
                         self._fill_trace(
                             trace, scene, None, failures=failures, aborted=True
                         )
@@ -611,7 +627,12 @@ class LlmService:
                 )
                 context_count = len(getattr(req, "contexts", None) or [])
                 prompt_length = len(req_prompt(req))
-                logger.info(
+                log = (
+                    logger.debug
+                    if (quiet or scene == ModelScene.PROACTIVE)
+                    else logger.info
+                )
+                log(
                     f"[主动消息] 调用 LLM 成功喵"
                     f"（候选 #{candidate.index} / {candidate.source}"
                     f"{'，已回退' if candidate.index > 0 else ''}"
@@ -741,8 +762,21 @@ class LlmService:
             return
 
         trace["provider_id"] = provider_id_of(provider) or candidate.provider_id
-        # 摘掉 model 覆盖后成功时，实际生效的是 Provider 默认模型。
-        trace["model"] = _response_model(response) or effective_model or ""
+        # 摘掉 model 覆盖或走默认模型时，从 Provider 实例读取真实默认模型名。
+        default_model = ""
+        if provider is not None:
+            getter = getattr(provider, "get_model", None)
+            if callable(getter):
+                try:
+                    default_model = str(getter() or "")
+                except Exception:
+                    default_model = ""
+        trace["model"] = (
+            _response_model(response)
+            or effective_model
+            or default_model
+            or str(getattr(provider, "model_name", "") or "")
+        )
         trace["fallback_index"] = candidate.index
         trace["provider_type"] = type(provider).__name__ if provider else ""
 
