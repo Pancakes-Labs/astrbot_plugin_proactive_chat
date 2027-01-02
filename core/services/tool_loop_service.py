@@ -528,13 +528,14 @@ class ToolLoopService:
 
     @staticmethod
     def _fallback_index(effective: Any, primary: Any, fallbacks: list) -> int:
-        """按实际生效 Provider 推算它在回退链中的下标。"""
+        """按实际生效 Provider 推算它在回退链中的下标（先全量比身份再比 id）。"""
         if effective is None or effective is primary:
             return 0
         for provider, candidate in fallbacks or []:
             if provider is effective:
                 return max(int(getattr(candidate, "index", 0) or 0), 0)
-            # 部分实现会重新实例化同 id 的 Provider，按 id 兜底比对。
+        # 部分实现会重新实例化同 id 的 Provider，全部身份比对未命中后再按 id 兜底。
+        for provider, candidate in fallbacks or []:
             if _provider_id(provider) and _provider_id(provider) == _provider_id(
                 effective
             ):
