@@ -15,6 +15,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
 from astrbot.api import logger
 
+from ...utils.banner import print_banner, print_startup_summary, print_stop_summary
 from ..adapters.astrbot_platform import iter_active_platform_instances
 
 
@@ -31,15 +32,27 @@ class LifecycleService:
     async def initialize(self) -> None:
         """插件的异步初始化函数。
 
-        流程：初始化锁与状态 -> 加载数据 -> 解析时区 -> 启动遥测与调度器 ->
-        依赖平台的恢复流程（平台未就绪时推迟）-> 启动通知中心与 Web 端。
+        流程：打印横幅与复位状态 -> 加载数据 -> 解析时区 -> 启动遥测与调度器 ->
+        依赖平台的恢复流程（平台未就绪时推迟）-> 启动通知中心与 Web 端 ->
+        启动汇总大屏（待外围服务与任务恢复均落定后仅打印一次）。
         """
         plugin = self.plugin
+        try:
+            print_banner()
+        except Exception as e:
+            logger.debug(f"[主动消息] 启动横幅打印失败喵: {e}")
+
         # 复位容器的生命周期状态与并发锁。
         plugin._terminating = False
         plugin._startup_finalized = False
         plugin._startup_lock = asyncio.Lock()
         plugin._startup_task = None
+        plugin._init_started_mono = time.monotonic()
+        plugin._init_services_done = False
+        plugin._startup_recovery_done = False
+        plugin._startup_summary_printed = False
+        plugin._startup_stats = {}
+        plugin._stop_summary_printed = False
 
         plugin.data_lock = asyncio.Lock()
 
@@ -56,7 +69,7 @@ class LifecycleService:
         # 加载持久化的会话数据。
         async with plugin.data_lock:
             await plugin.storage_service.load_data()
-        logger.info("[主动消息] 已成功从文件加载会话数据喵。")
+        logger.debug("[主动消息] 已成功从文件加载会话数据喵。")
 
         # 配置装配阶段若有个别关闭型覆写落盘失败，这里再补一次。
         await self._retry_pending_disabled_overrides("加载会话数据后")
@@ -91,7 +104,7 @@ class LifecycleService:
         # 独立主动消息计时器不依赖 APScheduler 且链路自包含：数据加载完立即挂载并启动看门狗，
         # 即使平台适配器尚未就绪也不会漏掉本轮倒计时；finalize_startup 再按生效配置对齐一次。
         try:
-            await plugin.scheduler_service.setup_group_independent_timers()
+            await plugin.scheduler_service.setup_group_independent_timers(silent=True)
             start_watchdog = getattr(
                 plugin.scheduler_service, "start_group_independent_watchdog", None
             )
@@ -116,7 +129,7 @@ class LifecycleService:
                     self.wait_for_platforms_then_finalize()
                 )
         else:
-            logger.info(
+            logger.debug(
                 "[主动消息] 平台适配器尚未加载，定时任务恢复将推迟至 AstrBot 加载完成后执行喵。"
             )
             plugin._startup_task = asyncio.create_task(
@@ -153,6 +166,29 @@ class LifecycleService:
                     )
                 )
 
+        plugin._init_services_done = True
+        self._maybe_print_startup_summary()
+
+    def _maybe_print_startup_summary(self) -> None:
+        """在外围服务与定时任务恢复均落定后打印一次启动汇总大屏。"""
+        plugin = self.plugin
+        if (
+            getattr(plugin, "_startup_summary_printed", False)
+            or getattr(plugin, "_terminating", False)
+            or not getattr(plugin, "_init_services_done", False)
+            or not (
+                getattr(plugin, "_startup_finalized", False)
+                or getattr(plugin, "_startup_recovery_done", False)
+            )
+        ):
+            return
+        try:
+            print_startup_summary(plugin)
+            plugin._startup_summary_printed = True
+        except Exception as e:
+            plugin._startup_summary_printed = True
+            logger.debug(f"[主动消息] 启动汇总大屏打印失败喵: {e}")
+
     def are_platforms_available(self) -> bool:
         """判断是否已有可用的 IM 平台适配器实例。"""
         try:
@@ -170,6 +206,9 @@ class LifecycleService:
         plugin = self.plugin
         if plugin._startup_finalized or getattr(plugin, "_terminating", False):
             return
+        # 兜底：若 AstrBot 加载完成钩子早于 initialize 到达，保证锁已创建。
+        if getattr(plugin, "_startup_lock", None) is None:
+            plugin._startup_lock = asyncio.Lock()
 
         async with plugin._startup_lock:
             if plugin._startup_finalized or getattr(plugin, "_terminating", False):
@@ -183,20 +222,26 @@ class LifecycleService:
 
             self.restore_last_message_times()
 
-            await plugin.scheduler_service.init_jobs_from_data()
-            logger.info("[主动消息] 调度器已初始化喵。")
+            recovery_stats = await plugin.scheduler_service.init_jobs_from_data(
+                silent=True
+            )
+            if isinstance(recovery_stats, dict):
+                plugin._startup_stats = dict(recovery_stats)
+            logger.debug("[主动消息] 调度器已初始化喵。")
 
             if getattr(plugin, "_terminating", False):
                 return
 
-            await plugin.scheduler_service.setup_auto_triggers_for_enabled_sessions()
-            logger.info("[主动消息] 自动主动消息触发器初始化完成喵。")
+            await plugin.scheduler_service.setup_auto_triggers_for_enabled_sessions(
+                silent=True
+            )
+            logger.debug("[主动消息] 自动主动消息触发器初始化完成喵。")
 
             if getattr(plugin, "_terminating", False):
                 return
 
-            await plugin.scheduler_service.setup_group_independent_timers()
-            logger.info("[主动消息] 群聊独立主动消息计时器初始化完成喵。")
+            await plugin.scheduler_service.setup_group_independent_timers(silent=True)
+            logger.debug("[主动消息] 群聊独立主动消息计时器初始化完成喵。")
             start_watchdog = getattr(
                 plugin.scheduler_service, "start_group_independent_watchdog", None
             )
@@ -205,6 +250,9 @@ class LifecycleService:
 
             if not allow_retry:
                 plugin._startup_finalized = True
+            plugin._startup_recovery_done = True
+
+        self._maybe_print_startup_summary()
 
     async def _retry_pending_disabled_overrides(self, stage: str) -> None:
         """重试关闭型覆写，并在待处理清单发生变化后持久化配置。
@@ -225,7 +273,7 @@ class LifecycleService:
             return
 
         if written:
-            logger.info(f"[主动消息] {stage}补写了 {written} 个关闭型覆写喵。")
+            logger.debug(f"[主动消息] {stage}补写了 {written} 个关闭型覆写喵。")
         # 清单变化（含清空但写入数为 0）都必须落盘，避免磁盘残留旧条目。
         if changed or self._pending_snapshot() != before:
             await self._persist_config()
@@ -281,7 +329,7 @@ class LifecycleService:
             )
 
         if restored_count > 0:
-            logger.info(
+            logger.debug(
                 f"[主动消息] 已从持久化数据恢复 {restored_count} 个会话在插件启动后的消息时间喵。"
             )
 
@@ -300,6 +348,7 @@ class LifecycleService:
 
         超时后按当前可用平台尽力恢复（allow_retry），避免永久卡在等待态。
         """
+        plugin = self.plugin
         deadline = time.monotonic() + self.STARTUP_PLATFORM_WAIT_TIMEOUT
         try:
             while not self.are_platforms_available():
@@ -317,15 +366,28 @@ class LifecycleService:
             logger.error(
                 f"[主动消息] 延迟恢复定时任务失败喵:\n{traceback.format_exc()}"
             )
+            # 恢复流程已终止（含异常路径），如实记录未完成并放行一次大屏，
+            # 让面板把恢复项显示为未就绪而不是永远不打印启动大屏。
+            if not getattr(plugin, "_terminating", False):
+                plugin._startup_recovery_done = True
+                self._maybe_print_startup_summary()
 
     async def terminate(self) -> None:
         """插件被卸载或停用时调用的清理函数。
 
         顺序：置终止标记 -> 取消启动任务 -> 关闭调度器 -> 取消各类计时器 ->
-        上报遥测与保存数据 -> 卸载异常处理器 -> 停止 Web 端与通知中心。
+        上报遥测与保存数据 -> 卸载异常处理器 -> 停止 Web 端与通知中心 ->
+        全部回收完成后打印停止汇总大屏。
         """
         plugin = self.plugin
-        logger.info("[主动消息] 收到插件终止指令，开始清理资源喵。")
+        plugin._stop_started_mono = time.monotonic()
+        plugin._stop_stats = {
+            "had_exception_handler": bool(
+                getattr(plugin, "_exception_handler_installed", False)
+            ),
+            "data_saved": False,
+        }
+        logger.debug("[主动消息] 收到插件终止指令，开始清理资源喵。")
 
         # 先置位终止标记，后续流程据此提前退出。
         plugin._terminating = True
@@ -339,10 +401,11 @@ class LifecycleService:
         if getattr(plugin, "scheduler", None) and plugin.scheduler.running:
             try:
                 jobs = plugin.scheduler.get_jobs()
+                plugin._stop_stats["removed_jobs"] = len(jobs)
                 plugin.scheduler.remove_all_jobs()
-                logger.info(f"[主动消息] 已清理 {len(jobs)} 个调度器任务喵。")
+                logger.debug(f"[主动消息] 已清理 {len(jobs)} 个调度器任务喵。")
                 plugin.scheduler.shutdown(wait=False)
-                logger.info("[主动消息] 调度器已关闭喵。")
+                logger.debug("[主动消息] 调度器已关闭喵。")
             except Exception as e:
                 logger.error(f"[主动消息] 关闭调度器时出错喵: {e}")
 
@@ -356,41 +419,58 @@ class LifecycleService:
 
         # 取消所有群聊沉默计时器。
         timer_count = len(plugin.group_timers)
+        plugin._stop_stats["group_timers"] = timer_count
         for session_id, timer in list(plugin.group_timers.items()):
             try:
                 timer.cancel()
             except Exception as e:
                 logger.warning(f"[主动消息] 取消计时器时出错喵: {e}")
         plugin.group_timers.clear()
-        logger.info(f"[主动消息] 已取消 {timer_count} 个正在运行的群聊沉默计时器喵。")
+        logger.debug(f"[主动消息] 已取消 {timer_count} 个正在运行的群聊沉默计时器喵。")
 
         # 取消所有自动触发计时器。
         auto_trigger_count = len(plugin.auto_trigger_timers)
+        plugin._stop_stats["auto_timers"] = auto_trigger_count
         for session_id, timer in list(plugin.auto_trigger_timers.items()):
             try:
                 timer.cancel()
             except Exception as e:
                 logger.warning(f"[主动消息] 取消自动触发计时器时出错喵: {e}")
         plugin.auto_trigger_timers.clear()
-        logger.info(f"[主动消息] 已取消 {auto_trigger_count} 个自动触发计时器喵。")
+        logger.debug(f"[主动消息] 已取消 {auto_trigger_count} 个自动触发计时器喵。")
 
         # 先停止看门狗再取消所有群聊独立主动消息计时器，避免终止阶段被看门狗补建。
+        watchdog_task = getattr(
+            plugin.scheduler_service, "_independent_watchdog_task", None
+        )
         stop_watchdog = getattr(
             plugin.scheduler_service, "stop_group_independent_watchdog", None
         )
         if callable(stop_watchdog):
             stop_watchdog()
         independent_count = len(plugin.group_independent_timers)
+        plugin._stop_stats["independent_timers"] = independent_count
         for session_id, timer in list(plugin.group_independent_timers.items()):
             try:
                 timer.cancel()
             except Exception as e:
                 logger.warning(f"[主动消息] 取消群聊独立计时器时出错喵: {e}")
         plugin.group_independent_timers.clear()
-        logger.info(f"[主动消息] 已取消 {independent_count} 个群聊独立计时器喵。")
+        logger.debug(f"[主动消息] 已取消 {independent_count} 个群聊独立计时器喵。")
 
         # 按下述顺序收尾：等待启动任务 -> 遥测 -> 保存数据 -> 停止外部组件。
         try:
+            # 同步 cancel 的看门狗与 shutdown(wait=False) 的调度器都要让出一次事件循环
+            # 才能真正完成状态翻转，否则停止大屏会把它们误报为未停止/未关闭。
+            if watchdog_task is not None:
+                try:
+                    await watchdog_task
+                except asyncio.CancelledError:
+                    pass
+                except Exception:
+                    pass
+            await asyncio.sleep(0)
+
             if startup_task:
                 try:
                     await startup_task
@@ -425,7 +505,8 @@ class LifecycleService:
                 try:
                     async with plugin.data_lock:
                         await plugin.storage_service.save_data()
-                    logger.info("[主动消息] 会话数据已保存喵。")
+                    plugin._stop_stats["data_saved"] = True
+                    logger.debug("[主动消息] 会话数据已保存喵。")
                 except Exception as e:
                     logger.error(f"[主动消息] 保存数据时出错喵: {e}")
 
@@ -456,4 +537,9 @@ class LifecycleService:
                 except Exception as e:
                     logger.debug(f"[主动消息] 遥测会话关闭失败喵: {e}")
 
-            logger.info("[主动消息] 主动消息插件已终止喵。")
+            if not getattr(plugin, "_stop_summary_printed", False):
+                plugin._stop_summary_printed = True
+                try:
+                    print_stop_summary(plugin)
+                except Exception as e:
+                    logger.debug(f"[主动消息] 停止汇总大屏打印失败喵: {e}")

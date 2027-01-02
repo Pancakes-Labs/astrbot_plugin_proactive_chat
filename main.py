@@ -127,6 +127,16 @@ class ProactiveChatPlugin(star.Star):
         self._startup_finalized: bool = False
         self._startup_lock: asyncio.Lock | None = None
         self._startup_task: asyncio.Task[None] | None = None
+        # 启动汇总大屏与停机大屏的真实状态采集辅助字段。
+        self._init_started_mono: float = 0.0
+        self._init_services_done: bool = False
+        self._startup_recovery_done: bool = False
+        self._startup_summary_printed: bool = False
+        self._startup_waiting_logged: bool = False
+        self._startup_stats: dict = {}
+        self._stop_started_mono: float = 0.0
+        self._stop_stats: dict = {}
+        self._stop_summary_printed: bool = False
 
         # 群聊沉默倒计时与自动触发计时器
         self.group_timers: dict[str, asyncio.TimerHandle] = {}
@@ -146,7 +156,7 @@ class ProactiveChatPlugin(star.Star):
         self.first_message_logged: set[str] = set()
         self._cleanup_counter = 0
 
-        logger.info("[主动消息] 插件实例已创建喵。")
+        logger.debug("[主动消息] 插件实例已创建喵。")
 
     # ==================================================================
     # 生命周期
@@ -369,7 +379,10 @@ class ProactiveChatPlugin(star.Star):
     # 主动消息主流程
     # ==================================================================
     async def check_and_chat(
-        self, session_id: str, trigger: TriggerSource = TriggerSource.SCHEDULE
+        self,
+        session_id: str,
+        trigger: TriggerSource = TriggerSource.SCHEDULE,
+        trigger_detail: str = "",
     ):
         """保留真实触发来源，完成一次完整的主动消息流程；返回本轮上下文。"""
-        return await self.orchestrator.run(session_id, trigger)
+        return await self.orchestrator.run(session_id, trigger, trigger_detail)

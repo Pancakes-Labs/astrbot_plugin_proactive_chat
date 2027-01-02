@@ -350,7 +350,7 @@ class NotificationCenter:
         """加载缓存并启动通知轮询任务。"""
         await self.load_cache()
         if not self.is_enabled():
-            logger.info("[主动消息] 通知系统未启用或配置不完整喵。")
+            logger.debug("[主动消息] 通知系统未启用或配置不完整喵。")
             return
 
         changed = await self.refresh()
@@ -383,7 +383,7 @@ class NotificationCenter:
                     logger.warning(f"[主动消息] 通知轮询任务异常喵: {e} (可忽略)")
 
         self._poll_task = asyncio.create_task(_poll_loop())
-        logger.info("[主动消息] 通知系统已启动喵。")
+        logger.debug("[主动消息] 通知系统已启动喵。")
 
     async def stop(self) -> None:
         """停止轮询任务并保存缓存。"""
@@ -391,8 +391,10 @@ class NotificationCenter:
             self._poll_task.cancel()
             try:
                 await self._poll_task
+            except asyncio.CancelledError:
+                pass
             except Exception:
                 pass
             self._poll_task = None
         await self.save_cache()
-        logger.info("[主动消息] 通知系统已停止喵。")
+        logger.debug("[主动消息] 通知系统已停止喵。")
