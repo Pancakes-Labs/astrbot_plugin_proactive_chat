@@ -39,18 +39,19 @@ class GatingStage(BaseStage):
         is_allowed, block_reason = await self.orchestrator.is_chat_allowed(session_id)
         if not is_allowed:
             # 免打扰、会话禁用、配置缺失等应重新调度；其余原因统一提示。
+            ctx.report.outcome_code = block_reason
             if block_reason == "quiet_hours":
-                logger.info("[主动消息] 当前为免打扰时段，跳过并重新调度喵。")
+                logger.debug("[主动消息] 当前为免打扰时段，跳过并重新调度喵。")
             elif block_reason == "session_disabled":
-                logger.info(
+                logger.debug(
                     f"[主动消息] {plugin.session_service.get_session_log_str(session_id)} 已被禁用，跳过并重新调度喵。"
                 )
             elif block_reason == "session_config_missing":
-                logger.info(
+                logger.debug(
                     f"[主动消息] {plugin.session_service.get_session_log_str(session_id)} 未命中有效会话配置，跳过并重新调度喵。"
                 )
             else:
-                logger.info(
+                logger.debug(
                     f"[主动消息] {plugin.session_service.get_session_log_str(session_id)} 当前不满足触发条件（原因: {block_reason}），跳过并重新调度喵。"
                 )
             ctx.abort(block_reason)
@@ -59,6 +60,7 @@ class GatingStage(BaseStage):
         session_config = plugin.config_service.get_session_config(session_id)
         if not session_config:
             # 配置缺失：终止本次流程，不再重调度。
+            ctx.report.outcome_code = "session_config_missing"
             ctx.abort("session_config_missing")
             return StageResult.STOP
 
@@ -84,20 +86,24 @@ class GatingStage(BaseStage):
                     f"[主动消息] {plugin.session_service.get_session_log_str(session_id, session_config)} 的未回复计数缺失，"
                     "但存在历史调度痕迹，本次主动消息暂停，请人工确认是否已达上限喵。"
                 )
+                ctx.report.outcome_code = "untrusted_unanswered_count"
                 ctx.abort("untrusted_unanswered_count")
                 return StageResult.STOP
             if reaches_max_unanswered(state, max_unanswered):
-                logger.info(
+                logger.debug(
                     f"[主动消息] {plugin.session_service.get_session_log_str(session_id, session_config)} 的未回复次数 ({unanswered_count}) 已达到上限 ({max_unanswered})，暂停主动消息喵。"
                 )
                 if self._discard_preset(plugin, session_id):
                     await plugin.storage_service.save_data()
+                ctx.report.outcome_code = "max_unanswered"
+                ctx.report.detail_text = str(max_unanswered)
                 ctx.abort("max_unanswered")
                 return StageResult.STOP
 
         ctx.unanswered_count = unanswered_count
+        ctx.report.unanswered_before = unanswered_count
 
-        logger.info(
+        logger.debug(
             f"[主动消息] 开始生成第 {unanswered_count + 1} 次主动消息喵，当前未回复次数: {unanswered_count} 次喵。"
         )
         # 遥测启用时上报“主动任务已开始”。
