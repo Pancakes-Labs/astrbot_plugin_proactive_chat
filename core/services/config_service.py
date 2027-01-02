@@ -109,7 +109,7 @@ class ConfigService:
 
             self._validate_model_settings(defaults)
 
-            logger.info("[主动消息] 配置验证完成喵。")
+            logger.debug("[主动消息] 配置验证完成喵。")
 
         except Exception as e:
             logger.error(f"[主动消息] 配置验证过程出错喵: {e}")

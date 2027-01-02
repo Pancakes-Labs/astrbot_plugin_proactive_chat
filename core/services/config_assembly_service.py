@@ -153,7 +153,7 @@ class ConfigAssemblyService:
 
         self._feature_defaults = defaults
         if declared:
-            logger.info(f"[主动消息] 已装配 {len(declared)} 项 Feature 配置声明喵。")
+            logger.debug(f"[主动消息] 已装配 {len(declared)} 项 Feature 配置声明喵。")
 
     @staticmethod
     def _find_missing_declarations(

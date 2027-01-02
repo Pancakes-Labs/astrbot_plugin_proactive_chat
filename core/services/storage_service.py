@@ -37,7 +37,7 @@ class StorageService:
         notice = getattr(self._store, "last_load_notice", "")
         if notice:
             logger.error(f"[主动消息] 会话数据加载异常喵: {notice}")
-        logger.info(
+        logger.debug(
             f"[主动消息] 会话数据加载完成，共 {len(self.plugin.session_data)} 条记录喵。"
         )
         await self._persist_initial_backup()
@@ -78,7 +78,7 @@ class StorageService:
 
         for session_id in invalid_sessions:
             del plugin.session_data[session_id]
-            logger.info(
+            logger.debug(
                 f"[主动消息] 清理了无效的会话数据: {plugin.session_service.get_session_log_str(session_id)}"
             )
 
