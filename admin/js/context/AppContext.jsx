@@ -6,8 +6,15 @@ const { createContext, useContext, useReducer } = React;
 
 // 管理端的全局状态树；由于项目未使用打包器，这里采用单文件 context 统一收口共享状态。
 const initialState = {
-    // 当前主内容区展示的视图 key。
-    currentView: 'status',
+    // 当前主内容区展示的视图 key（支持 ?view=logs 直接定位到指定页面，方便分享与预览）。
+    currentView: (function () {
+        try {
+            const key = new URLSearchParams(window.location.search).get('view');
+            return key || 'status';
+        } catch (e) {
+            return 'status';
+        }
+    })(),
     // 全局加载态，通常用于首屏或全量刷新。
     loading: false,
     // 最近一次操作失败信息，会显示在页面顶部错误卡片中。
@@ -29,6 +36,8 @@ const initialState = {
         last_sync_at: '',
         total_count: 0,
     },
+    // 日志中心未读 ERROR 计数（用户不在日志页时后台新增错误累加，进入日志页清零）。
+    logUnreadErrorCount: 0,
     // Markdown 文档浏览页的文件目录、当前文档与选中路径。
     markdownFiles: [],
     markdownDocument: null,
@@ -75,6 +84,10 @@ function reducer(state, action) {
                     total_count: 0,
                 },
             };
+        case 'INCREMENT_LOG_UNREAD':
+            return { ...state, logUnreadErrorCount: Math.min(999, (state.logUnreadErrorCount || 0) + 1) };
+        case 'RESET_LOG_UNREAD':
+            return state.logUnreadErrorCount ? { ...state, logUnreadErrorCount: 0 } : state;
         case 'SET_MARKDOWN_FILES':
             return { ...state, markdownFiles: action.payload || [] };
         case 'SET_MARKDOWN_DOCUMENT':
