@@ -602,7 +602,7 @@ class ContextService:
         if plugin_persona_id:
             if self.is_persona_none_marker(plugin_persona_id):
                 if log_shadow:
-                    logger.info(
+                    logger.debug(
                         f"[主动消息] 插件配置已显式禁用 {session_id} 的人格，本次不注入系统提示词喵。"
                     )
                 return PersonaResolution(
@@ -621,7 +621,7 @@ class ContextService:
                 # 否则用户显式选定的插件人格会被规则静默吞掉。
                 if not candidates:
                     if log_shadow:
-                        logger.info(
+                        logger.debug(
                             f"[主动消息] 自定义规则已将 {session_id} 的人格设为 [%None]，本次不注入人格喵。"
                         )
                     return PersonaResolution(

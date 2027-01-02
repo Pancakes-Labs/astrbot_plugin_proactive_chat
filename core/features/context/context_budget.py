@@ -99,7 +99,7 @@ def apply_budget(
     if trimmable <= limit:
         return blocks, False
 
-    logger.info(
+    logger.debug(
         f"[主动消息] 可裁剪上下文总量 {trimmable} 字超过预算 {limit} 字，"
         f"开始按重要性从低到高裁剪喵。"
     )
