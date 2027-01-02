@@ -213,8 +213,11 @@ class BandDecisionService:
                 )
                 return
 
+            meta: dict[str, Any] = {}
             try:
-                decision = await self._ask_decision_model(session_id, session_config)
+                decision = await self._ask_decision_model(
+                    session_id, session_config, meta
+                )
             except Exception as e:  # noqa: BLE001 - 决策失败不能中断排期
                 logger.warning(
                     f"[主动消息] {plugin.session_service.get_session_log_str(session_id, session_config)} "
@@ -239,13 +242,18 @@ class BandDecisionService:
                 band,
                 raw_text,
                 failure_reason="history_failed" if history_failed else "",
+                meta=meta,
             )
+            self._print_decision_card(session_id, session_config, meta)
         finally:
             if self._active.get(session_id) == generation:
                 self._active.pop(session_id, None)
 
     async def _ask_decision_model(
-        self, session_id: str, session_config: dict
+        self,
+        session_id: str,
+        session_config: dict,
+        meta: dict[str, Any] | None = None,
     ) -> tuple[str, str] | None:
         """构造决策提示词并调用 decisions 场景模型。
 
@@ -297,12 +305,17 @@ class BandDecisionService:
             extra_parts=[],
             scene=ModelScene.DECISIONS,
             trace=trace,
+            quiet=True,
         )
+        if meta is not None:
+            meta["trace"] = trace
+            if response is not None:
+                meta["raw_text"] = plugin.llm_service.extract_response_text(response)
         if response is None:
             return "", ""
         raw_text = plugin.llm_service.extract_response_text(response)
         band = parse_decision_band(raw_text)
-        logger.info(
+        logger.debug(
             f"[主动消息] {plugin.session_service.get_session_log_str(session_id, session_config)} "
             f"的调度档位决策结果：{band or '无法解析'}（原始输出 {raw_text[:40]!r}）喵。"
         )
@@ -376,6 +389,7 @@ class BandDecisionService:
         raw_text: str,
         *,
         failure_reason: str = "",
+        meta: dict[str, Any] | None = None,
     ) -> None:
         """把决策档位写回会话状态并覆盖排期。
 
@@ -386,26 +400,41 @@ class BandDecisionService:
         broadcast_reason = ""
 
         async with plugin.data_lock:
-            if getattr(plugin, "_terminating", False):
-                return
-            if self._generations.get(session_id) != generation:
+            if meta is not None:
+                meta["applied"] = False
+            if (
+                getattr(plugin, "_terminating", False)
+                or self._generations.get(session_id) != generation
+            ):
+                if meta is not None:
+                    meta["silent_skip"] = True
                 return
             session_config = plugin.config_service.get_session_config(session_id)
             if not session_config or not session_config.get(ENABLED_KEY, False):
+                if meta is not None:
+                    meta["silent_skip"] = True
                 return
             schedule_conf = session_config.get("schedule_settings") or {}
             if resolve_strategy(schedule_conf) != STRATEGY_BAND:
+                if meta is not None:
+                    meta["silent_skip"] = True
                 return
             session_payload = plugin.session_data.setdefault(session_id, {})
             if plugin.scheduler_service.is_muted(session_payload):
+                if meta is not None:
+                    meta["applied_text"] = "会话已处于静默态，未覆盖排期"
                 return
             if self._last_user_message_time(session_id) > float(user_marker or 0):
+                if meta is not None:
+                    meta["applied_text"] = "决策期间用户有新发言，结果作废"
                 return
             # 兜底任务已触发或已被移除时不再覆盖排期，避免与正在进行的运行重叠。
             scheduler = getattr(plugin, "scheduler", None)
             if scheduler is not None:
                 try:
                     if scheduler.get_job(session_id) is None:
+                        if meta is not None:
+                            meta["applied_text"] = "兜底任务已触发或取消，未覆盖排期"
                         logger.debug(
                             f"[主动消息] {plugin.session_service.get_session_log_str(session_id, session_config)} "
                             "的兜底任务已不存在，放弃本次调度档位决策结果喵。"
@@ -444,10 +473,52 @@ class BandDecisionService:
                     schedule_conf,
                     session_payload,
                     band,
+                    meta,
                 )
+            if meta is not None and not band:
+                meta["applied"] = False
+                meta["applied_text"] = "保留原兜底排期（模型输出无效）"
 
         if broadcast_reason:
             await self._notify_web_console(broadcast_reason)
+
+    def _print_decision_card(
+        self, session_id: str, session_config: dict, meta: dict[str, Any]
+    ) -> None:
+        """输出紧凑的调度档位决策卡片。"""
+        if not meta or meta.get("silent_skip") or not meta.get("applied_text"):
+            return
+        try:
+            if getattr(self.plugin, "_terminating", False):
+                return
+            from ..pipeline.run_report_panel import print_mini_card
+
+            session_label = self.plugin.session_service.get_session_log_str(
+                session_id, session_config
+            )
+            band = str(meta.get("band") or "")
+            label = band_label(band) if band else ""
+            if band and label and label != band:
+                band_text = f"{band} · {label}"
+            else:
+                band_text = band or "无法解析"
+            trace = meta.get("trace") or {}
+            model = str(trace.get("model") or "") or "默认模型"
+            provider_id = str(trace.get("provider_id") or "")
+            model_text = f"{model}（{provider_id}）" if provider_id else model
+            elapsed = float(trace.get("elapsed_seconds") or 0.0)
+            applied_text = str(
+                meta.get("applied_text") or meta.get("discard_reason") or "未应用"
+            )
+            rows = [
+                ("📋 会话", session_label),
+                ("🎯 决策档位", band_text),
+                ("🧠 决策模型", f"{model_text} · {elapsed:.2f}s"),
+                ("📅 排期结果", applied_text),
+            ]
+            print_mini_card("调度档位决策", rows)
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[主动消息] 打印档位决策卡片失败喵: {e}")
 
     async def _apply_band_locked(
         self,
@@ -456,6 +527,7 @@ class BandDecisionService:
         schedule_conf: dict,
         session_payload: dict,
         band: str,
+        meta: dict[str, Any] | None = None,
     ) -> str:
         """持锁状态下应用决策档位；返回需要广播的原因，空串表示不广播。"""
         plugin = self.plugin
@@ -480,7 +552,11 @@ class BandDecisionService:
             session_payload["band_decision_failures"] = 0
             session_payload["band_decision_ok"] = True
             session_payload["band_decision_at"] = decided_at
-            logger.info(
+            if meta is not None:
+                meta["applied"] = True
+                meta["band"] = band
+                meta["applied_text"] = "已进入无限期静默（等待用户发言唤醒）"
+            logger.debug(
                 f"[主动消息] {session_log} 的调度档位决策判定不再主动开口，"
                 "已进入静默态，等待用户下次发言唤醒喵。"
             )
@@ -505,7 +581,7 @@ class BandDecisionService:
             # 展示口径跟随实际排期，避免卡片仍显示原档位取样值。
             min_interval = max_interval = random_interval
             run_date = datetime.fromtimestamp(next_trigger_time, tz=plugin.timezone)
-            logger.info(
+            logger.debug(
                 f"[主动消息] {session_log} 的决策排期命中免打扰时段，已顺延至："
                 f"{run_date.strftime('%Y-%m-%d %H:%M:%S')} 喵。"
             )
@@ -537,7 +613,11 @@ class BandDecisionService:
         await plugin.storage_service.save_data()
 
         label = band_label(band)
-        logger.info(
+        if meta is not None:
+            meta["applied"] = True
+            meta["band"] = band
+            meta["applied_text"] = run_date.strftime("%Y-%m-%d %H:%M:%S")
+        logger.debug(
             f"[主动消息] {session_log} 的调度档位决策完成"
             f"{'（' + label + '）' if label else ''}，已覆盖排期为："
             f"{run_date.strftime('%Y-%m-%d %H:%M:%S')} 喵。"
