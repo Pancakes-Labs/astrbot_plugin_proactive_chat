@@ -173,19 +173,23 @@ class RunReportPanel:
         )
         return str(self.rep.outcome_code or self.rep.abort_reason or ctx_abort or "")
 
-    def _classify(self) -> str:
+    def _has_error(self) -> bool:
         code = self._outcome_code()
-        if self.rep.stage_exit == "exception" or code in {
+        return self.rep.stage_exit == "exception" or code in {
             "llm_failed",
             "empty_response",
             "missing_outcome",
             "context_prepare_failed",
             "pre_hook",
             "post_hook",
-        }:
-            return "error"
+        }
+
+    def _classify(self) -> str:
+        code = self._outcome_code()
         if self.rep.sent:
             return "sent"
+        if self._has_error():
+            return "error"
         if self.ctx is not None and getattr(self.ctx, "outcome", None) is not None:
             if self.rep.delivery_reached and code == "send_failed":
                 return "send_failed"
@@ -444,6 +448,7 @@ class RunReportPanel:
     def build(self, width: int = 60) -> list[str]:
         rep = self.rep
         kind = self._classify()
+        has_error = self._has_error()
         version = getattr(self.plugin, "version", None) or get_plugin_version()
         panel = _PanelBuilder(width)
         session_label = self.session_id
@@ -464,6 +469,8 @@ class RunReportPanel:
                 subtitle = "已送达 · 群独立主动消息"
             elif isinstance(rep.unanswered_after, int) and rep.unanswered_after > 0:
                 subtitle = f"已送达 · 第 {rep.unanswered_after} 次主动消息"
+            if has_error:
+                icon, subtitle = "⚠️", "已送达 · 后续收尾环节出现异常"
         elif kind == "skipped":
             icon = "⏭️"
             subtitle = "本轮跳过 · 未进入生成"
@@ -543,18 +550,11 @@ class RunReportPanel:
                 )
             _kv_rows(panel, gen_rows)
 
-            if kind == "error":
-                panel.divider()
-                panel.row("🚨 失败详情")
-                err_rows: list[tuple[str, str]] = [("❗ 失败原因", self._reason_text())]
-                if rep.detail_text and rep.detail_text not in err_rows[0][1]:
-                    err_rows.append(("📝 补充说明", rep.detail_text))
-                _kv_rows(panel, err_rows)
-            elif kind == "blocked_after_gen":
+            if kind == "blocked_after_gen":
                 panel.divider()
                 panel.row("🚫 拦截详情")
                 _kv_rows(panel, [("🚫 拦截原因", self._reason_text())])
-            elif kind in {"sent", "send_failed"}:
+            if kind in {"sent", "send_failed"}:
                 panel.divider()
                 panel.row("📦 投递结果")
                 delivery_rows: list[tuple[str, str]] = []
@@ -578,6 +578,16 @@ class RunReportPanel:
                     delivery_rows.append(("💬 内容预览", preview))
                 _kv_rows(panel, delivery_rows)
 
+            if has_error:
+                panel.divider()
+                panel.row("🚨 异常详情" if rep.sent else "🚨 失败详情")
+                err_rows = [
+                    ("❗ 异常原因" if rep.sent else "❗ 失败原因", self._reason_text())
+                ]
+                if rep.detail_text and rep.detail_text not in err_rows[0][1]:
+                    err_rows.append(("📝 补充说明", rep.detail_text))
+                _kv_rows(panel, err_rows)
+
             panel.divider()
             tail_rows: list[tuple[str, str]] = []
             if rep.sent:
@@ -592,7 +602,9 @@ class RunReportPanel:
 
         panel.divider()
         if kind == "sent":
-            if rep.archive_status in {"unverified", "failed"}:
+            if has_error:
+                status = "消息已送达，但收尾环节出现异常（见上方异常详情）"
+            elif rep.archive_status in {"unverified", "failed"}:
                 status = "消息已送达，但历史存档未完全确认（见上方）"
             else:
                 status = "本轮主动消息已送达，收尾与重排已落定 ✨"
