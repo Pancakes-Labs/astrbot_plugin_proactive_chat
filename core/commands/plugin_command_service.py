@@ -404,7 +404,11 @@ class PluginCommandService:
         plugin.manual_trigger_sessions.add(session_id)
         plugin._track_task(
             asyncio.create_task(
-                plugin.check_and_chat(session_id, trigger=TriggerSource.MANUAL)
+                plugin.check_and_chat(
+                    session_id,
+                    trigger=TriggerSource.MANUAL,
+                    trigger_detail="聊天指令触发",
+                )
             )
         )
         return True, "已开始立即发送"
