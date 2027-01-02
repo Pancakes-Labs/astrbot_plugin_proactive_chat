@@ -99,6 +99,7 @@ class SmartTemplateService:
         )
         system_prompt = build_smart_system_prompt(mode)
 
+        trace: dict = {}
         try:
             response = await asyncio.wait_for(
                 self.plugin.llm_service.generate_llm_response(
@@ -110,6 +111,8 @@ class SmartTemplateService:
                     prepared_prompt=user_prompt,
                     extra_parts=[],
                     scene=ModelScene.DECISIONS,
+                    trace=trace,
+                    quiet=True,
                 ),
                 timeout=timeout,
             )
@@ -139,11 +142,56 @@ class SmartTemplateService:
             return None
 
         picked = pool[index - 1]
-        logger.info(
+        logger.debug(
             f"[主动消息] 智能模板抽取命中：{picked.get('name') or '(未命名)'}"
             f"（候选 {index}/{len(pool)}）喵。"
         )
+        self._print_pick_card(ctx, picked, pool, index, trace)
         return picked
+
+    def _print_pick_card(
+        self,
+        ctx: Any,
+        picked: dict[str, Any],
+        pool: list[Any],
+        index: int,
+        trace: dict[str, Any],
+    ) -> None:
+        """输出紧凑的智能抽选结果卡片。"""
+        try:
+            if getattr(self.plugin, "_terminating", False):
+                return
+            from ..pipeline.run_report_panel import print_mini_card
+
+            session_id = getattr(ctx, "session_id", "")
+            session_label = self.plugin.session_service.get_session_log_str(
+                session_id,
+                self.plugin.config_service.get_session_config(session_id),
+            )
+            name = str(picked.get("name") or "(未命名)")
+            weight = picked.get("weight")
+            model = str(trace.get("model") or "") or "默认模型"
+            provider_id = str(trace.get("provider_id") or "")
+            model_text = f"{model}（{provider_id}）" if provider_id else model
+            fallback_index = int(trace.get("fallback_index") or 0)
+            if fallback_index > 0:
+                model_text += f" · 回退 {fallback_index} 次"
+            elapsed = float(trace.get("elapsed_seconds") or 0.0)
+            weight_text = f"（权重 {weight}）" if weight is not None else ""
+            print_mini_card(
+                "模板智能抽选",
+                [
+                    ("📋 会话", session_label),
+                    ("🎯 选中模板", f"{name}{weight_text}"),
+                    ("🧠 决策模型", model_text),
+                    (
+                        "📊 抽选范围",
+                        f"{len(pool)} 个候选 · 命中第 {index} 号 · {elapsed:.2f}s",
+                    ),
+                ],
+            )
+        except Exception as e:  # noqa: BLE001
+            logger.debug(f"[主动消息] 打印模板智能抽选卡片失败喵: {e}")
 
     def _recent_template_names(self, session_id: str) -> list[str]:
         """读取最近实际发出的模板名称，供决策模型判重。"""

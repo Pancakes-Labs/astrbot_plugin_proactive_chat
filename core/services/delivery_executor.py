@@ -128,7 +128,7 @@ class DeliveryExecutor:
             # 语音成功且不附带原文时才裁剪文本；语音失败仍发完整内容兜底。
             batch_plan = plan.media_only() if (voice_sent and not always_text) else plan
             if voice_sent and not always_text:
-                logger.info(
+                logger.debug(
                     "[主动消息] 语音已送达且未开启附带原文，本次仅补发媒体批次喵。"
                 )
             sent, batches, media, degraded = await self._send_batches(
@@ -404,7 +404,7 @@ class DeliveryExecutor:
 
         plugin = self.plugin
         try:
-            logger.info("[主动消息] 尝试进行手动TTS喵。")
+            logger.debug("[主动消息] 尝试进行手动TTS喵。")
             tts_provider = plugin.context.get_using_tts_provider(umo=session_id)
             if not tts_provider:
                 return False

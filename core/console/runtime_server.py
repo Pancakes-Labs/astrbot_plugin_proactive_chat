@@ -385,7 +385,7 @@ class WebConsoleServer:
 
         web_admin = self.config.get("web_admin", {})
         if not web_admin.get("enabled", False):
-            logger.info("[主动消息] Web 管理端未启用喵。")
+            logger.debug("[主动消息] Web 管理端未启用喵。")
             return
 
         host = web_admin.get("host", "127.0.0.1")
@@ -448,7 +448,7 @@ class WebConsoleServer:
 
         # 等待最多 1 秒确认服务状态，区分“已启动/启动失败/仍在启动”。
         if self.server.started:
-            logger.info(f"[主动消息] Web 管理端已启动喵: http://{host}:{port}")
+            logger.debug(f"[主动消息] Web 管理端已启动喵: http://{host}:{port}")
         elif self.server_task.done():
             logger.error(
                 f"[主动消息] Web 管理端启动失败喵: 端口 {host}:{port} 绑定未成功"
@@ -486,4 +486,4 @@ class WebConsoleServer:
                 logger.warning(f"[主动消息] 停止 Web 管理端时出现异常喵: {e!r}")
 
         self.realtime.clear()
-        logger.info("[主动消息] Web 管理端已停止喵。")
+        logger.debug("[主动消息] Web 管理端已停止喵。")

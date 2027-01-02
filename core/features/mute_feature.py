@@ -39,7 +39,9 @@ class MuteStage(BaseStage):
             return StageResult.CONTINUE
 
         mode = str((session_info or {}).get("mute_mode") or "")
-        logger.info(
+        ctx.report.outcome_code = "muted"
+        ctx.report.detail_text = mode
+        logger.debug(
             f"[主动消息] {plugin.session_service.get_session_log_str(session_id)} 当前处于静默态"
             f"（{mode}），跳过本次主动消息喵。"
         )

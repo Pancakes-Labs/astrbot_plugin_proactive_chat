@@ -291,7 +291,7 @@ class PromptPresetService:
             "picked_at": time.time(),
             "round_token": round_token,
         }
-        logger.info(
+        logger.debug(
             f"[主动消息] 已预选本轮提示词模板："
             f"{template.get('name') or '(未命名)'}"
             f"（权重为 {template.get('weight')}）喵。"
@@ -355,10 +355,10 @@ class PromptPresetService:
         )
         self.clear(session_id)
         if template is not None and profile_mismatch:
-            logger.info("[主动消息] 活动频率配置组已变更，原预选作废并现场重抽喵。")
+            logger.debug("[主动消息] 活动频率配置组已变更，原预选作废并现场重抽喵。")
             return None, False
         if template is None:
-            logger.info(
+            logger.debug(
                 "[主动消息] 预选提示词模板已不可用（可能被删除、停用或改了适用范围），"
                 "本轮重新抽取喵。"
             )

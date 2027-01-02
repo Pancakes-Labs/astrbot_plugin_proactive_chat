@@ -16,6 +16,7 @@ from .domain_enums import TriggerSource
 from .llm_outcome import LlmOutcome
 from .persona_resolution import PersonaResolution
 from .prompt_block import PromptBundle
+from .run_report import RunReport
 from .session_config import SessionConfig
 from .session_key import SessionKey
 
@@ -44,6 +45,7 @@ class ProactiveContext:
     prompts: PromptBundle = field(default_factory=PromptBundle)
     outcome: LlmOutcome | None = None
     delivery: DeliveryReport | None = None
+    report: RunReport = field(default_factory=RunReport)
 
     # --- 事件与追踪 ---
     event: Any = None

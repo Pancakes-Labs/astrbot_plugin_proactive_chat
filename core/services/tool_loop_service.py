@@ -51,6 +51,39 @@ def _provider_id(provider: Any) -> str:
     return ""
 
 
+def _provider_default_model(provider: Any) -> str:
+    """读取 Provider 当前默认模型名。"""
+    if provider is None:
+        return ""
+    getter = getattr(provider, "get_model", None)
+    if callable(getter):
+        try:
+            value = getter()
+            if value:
+                return str(value)
+        except Exception:
+            pass
+    return str(getattr(provider, "model_name", "") or "")
+
+
+def _override_model(provider: Any) -> str:
+    """读取模型覆盖包装器上声明的模型名（若有）。"""
+    value = getattr(provider, "_model", "") if provider is not None else ""
+    return str(value) if isinstance(value, str) else ""
+
+
+def _response_model(response: Any) -> str:
+    if response is None:
+        return ""
+    for attr in ("model", "model_name"):
+        value = getattr(response, attr, None)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    raw = getattr(response, "raw_completion", None)
+    value = getattr(raw, "model", None) if raw is not None else None
+    return value.strip() if isinstance(value, str) and value.strip() else ""
+
+
 class ToolLoopService:
     """链式工具调用的用例编排。"""
 
@@ -118,14 +151,14 @@ class ToolLoopService:
             return None
 
         if base_tools is None and not policy.exposes_send_tool:
-            logger.info("[主动消息] 无可用工具且未挂载代理发送工具，走单轮生成喵。")
+            logger.debug("[主动消息] 无可用工具且未挂载代理发送工具，走单轮生成喵。")
             return None
 
         # 清洗历史
         history_messages = self.plugin.context_service.sanitize_history_content(
             history_messages or []
         )
-        logger.info(
+        logger.debug(
             f"[主动消息] 本轮工具循环启用喵：模式={policy.mode}，"
             f"工具={tool_names or '(无)'}，代理发送="
             f"{'是' if policy.exposes_send_tool else '否'}，"
@@ -244,7 +277,7 @@ class ToolLoopService:
                 )
                 if planned_error == "event_stopped":
                     # 响应钩子已明确要求抑制本轮内容：既不投递也不回退生成。
-                    logger.info("[主动消息] 本轮内容被钩子抑制，放弃投递喵。")
+                    logger.debug("[主动消息] 本轮内容被钩子抑制，放弃投递喵。")
                     return SUPPRESSED
                 return self._finalize(
                     policy,
@@ -308,7 +341,7 @@ class ToolLoopService:
             collector.components.clear()
             collector.emit_count = 0
 
-        logger.info(
+        logger.debug(
             f"[主动消息] 工具循环结束喵：轮内工具调用 {len(collector.tool_calls)} 次，"
             f"代理发送 {collector.emit_count} 次，收集组件 {len(collector.components)} 个。"
         )
@@ -320,6 +353,15 @@ class ToolLoopService:
             outcome.final_user_prompt = (
                 getattr(result, "actual_prompt", "") if result else ""
             ) or final_user_prompt
+            model_name = self._resolve_effective_model(
+                effective_provider,
+                fallback_index,
+                primary_candidate,
+                fallbacks,
+                result,
+            )
+            outcome.model = model_name
+            outcome.fallback_index = fallback_index
         self._fill_trace(
             trace,
             effective_provider,
@@ -328,6 +370,13 @@ class ToolLoopService:
             candidate=primary_candidate,
             error=result.error_text if result else "",
         )
+        if isinstance(trace, dict):
+            trace["model"] = model_name
+            trace["tool_call_count"] = len(collector.tool_calls)
+            trace["tool_names"] = [
+                str(getattr(record, "name", "") or "-")
+                for record in collector.tool_calls
+            ]
         self._report(
             policy,
             collector,
@@ -401,7 +450,7 @@ class ToolLoopService:
             return None, True, ""
 
         if result.event_stopped:
-            logger.info("[主动消息] 工具循环被 LLM 事件钩子终止，本轮放弃投递喵。")
+            logger.debug("[主动消息] 工具循环被 LLM 事件钩子终止，本轮放弃投递喵。")
             return None, False, "event_stopped"
         if (
             result.error_text
@@ -452,14 +501,41 @@ class ToolLoopService:
         )
 
     @staticmethod
+    def _resolve_effective_model(
+        effective: Any,
+        fallback_index: int,
+        primary_candidate: Any,
+        fallbacks: list,
+        result: AgentRunResult | None,
+    ) -> str:
+        """按实际生效的 Provider/候选解析真实模型名，避免回退后误报主候选模型。"""
+        resp_model = _response_model(getattr(result, "final_response", None))
+        if resp_model:
+            return resp_model
+        override = _override_model(effective)
+        if override:
+            return override
+        cand = None
+        if fallback_index == 0:
+            cand = primary_candidate
+        else:
+            for _, item in fallbacks or []:
+                if int(getattr(item, "index", 0) or 0) == fallback_index:
+                    cand = item
+                    break
+        cand_model = str(getattr(cand, "model", "") or "") if cand else ""
+        return cand_model or _provider_default_model(effective)
+
+    @staticmethod
     def _fallback_index(effective: Any, primary: Any, fallbacks: list) -> int:
-        """按实际生效 Provider 推算它在回退链中的下标。"""
+        """按实际生效 Provider 推算它在回退链中的下标（先全量比身份再比 id）。"""
         if effective is None or effective is primary:
             return 0
         for provider, candidate in fallbacks or []:
             if provider is effective:
                 return max(int(getattr(candidate, "index", 0) or 0), 0)
-            # 部分实现会重新实例化同 id 的 Provider，按 id 兜底比对。
+        # 部分实现会重新实例化同 id 的 Provider，全部身份比对未命中后再按 id 兜底。
+        for provider, candidate in fallbacks or []:
             if _provider_id(provider) and _provider_id(provider) == _provider_id(
                 effective
             ):
@@ -577,7 +653,12 @@ class ToolLoopService:
             tool_calls=list(collector.tool_calls) if policy.archive_tool_trace else [],
             from_tool_loop=True,
             tool_rounds=collector.rounds,
-            model=str(getattr(candidate, "model", "") or "") if candidate else "",
+            model=(
+                (str(getattr(candidate, "model", "") or "") if candidate else "")
+                or _provider_default_model(
+                    result.effective_provider if result else None
+                )
+            ),
             fallback_index=max(int(getattr(candidate, "index", 0) or 0), 0),
             failures=list(failures),
         )
@@ -601,7 +682,10 @@ class ToolLoopService:
         if provider is not None:
             trace["provider_id"] = _provider_id(provider)
             trace["provider_type"] = type(provider).__name__
-        trace["model"] = str(getattr(candidate, "model", "") or "") if candidate else ""
+        cand_model = str(getattr(candidate, "model", "") or "") if candidate else ""
+        trace["model"] = (
+            _override_model(provider) or cand_model or _provider_default_model(provider)
+        )
         if error:
             trace["error"] = error
 

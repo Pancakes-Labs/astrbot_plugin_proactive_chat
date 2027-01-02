@@ -1073,7 +1073,11 @@ class ApiRoutes:
             # 纳入统一任务登记，插件终止时可被一并取消，避免游离后台任务。
             plugin._track_task(
                 asyncio.create_task(
-                    plugin.check_and_chat(normalized, trigger=TriggerSource.MANUAL)
+                    plugin.check_and_chat(
+                        normalized,
+                        trigger=TriggerSource.MANUAL,
+                        trigger_detail="Web 管理端",
+                    )
                 )
             )
             await _broadcast_web_update("jobs")

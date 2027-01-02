@@ -232,7 +232,7 @@ class ProactiveEmitTool(FunctionTool):
         if not accepted:
             return "error: no valid message component was produced."
 
-        logger.info(
+        logger.debug(
             f"[主动消息] 代理发送工具已收集 {accepted} 个待投递组件喵"
             f"（第 {self.collector.emit_count} 次调用）。"
         )
@@ -825,7 +825,9 @@ async def run_tool_loop(
         # 只传目录不传回读工具时框架完全不截断，超大响应会直接进上下文；
         # 只传工具名又会让模型去调用一个本轮不存在的工具。两种情况都说明
         # 白名单里没有文件读取工具，这里显式告警，便于排查配置。
-        logger.info("[主动消息] 本轮未暴露文件读取工具，超大工具结果不会被截断落盘喵。")
+        logger.debug(
+            "[主动消息] 本轮未暴露文件读取工具，超大工具结果不会被截断落盘喵。"
+        )
     resolved_fallbacks = _resolve_fallback_providers(fallback_providers, provider)
     try:
         request = ProviderRequest(
@@ -846,7 +848,7 @@ async def run_tool_loop(
         # reset 会把 request 的内容固化进 run_context，之后改就来不及了。
         stopped = await _dispatch_request_hooks(plugin, event, request, prompt)
         if stopped:
-            logger.info("[主动消息] LLM 前置钩子终止了工具循环请求喵。")
+            logger.debug("[主动消息] LLM 前置钩子终止了工具循环请求喵。")
             return AgentRunResult(event_stopped=True)
 
         # 钩子可能往 func_tool 注入额外工具，按本轮策略复校验一次。
@@ -916,7 +918,7 @@ async def run_tool_loop(
     if review_response is not None and not await _dispatch_response_hooks(
         plugin, event, review_response
     ):
-        logger.info("[主动消息] LLM 后置钩子终止了事件传播，丢弃本轮工具循环结果喵。")
+        logger.debug("[主动消息] LLM 后置钩子终止了事件传播，丢弃本轮工具循环结果喵。")
         return AgentRunResult(
             final_response=final,
             max_steps_reached=max_steps_reached,
@@ -929,7 +931,7 @@ async def run_tool_loop(
     # 审查插件可能改写或清空真实投递内容，必须回写，否则改写无效。
     if has_delivery and not _sync_reviewed_components(review_response, collector):
         # 钩子清空了待投递内容：视为抑制本轮投递。
-        logger.info("[主动消息] 响应钩子清空了投递内容，本轮按抑制处理喵。")
+        logger.debug("[主动消息] 响应钩子清空了投递内容，本轮按抑制处理喵。")
         return AgentRunResult(
             final_response=final,
             max_steps_reached=max_steps_reached,
@@ -1000,7 +1002,7 @@ async def _consume_steps(
                 and not runner.done()
                 and _is_emit_tool_result(response, emit_call_ids)
             ):
-                logger.info(
+                logger.debug(
                     "[主动消息] 代理发送工具已收集到可投递内容，结束后续模型往返喵。"
                 )
                 _complete_runner_after_emit(runner)

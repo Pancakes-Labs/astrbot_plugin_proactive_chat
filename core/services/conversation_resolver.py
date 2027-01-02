@@ -63,7 +63,7 @@ class ConversationResolver:
 
         created = False
         if not conv_id:
-            logger.info(
+            logger.debug(
                 f"[主动消息] {plugin.session_service.get_session_log_str(session_id)} 是新会话，尝试创建新对话喵。"
             )
             try:
@@ -71,7 +71,7 @@ class ConversationResolver:
                     session_id
                 )
                 created = True
-                logger.info(f"[主动消息] 新对话创建成功喵，ID: {conv_id}")
+                logger.debug(f"[主动消息] 新对话创建成功喵，ID: {conv_id}")
             except Exception as e:
                 logger.error(f"[主动消息] 创建新对话失败喵: {e}", exc_info=True)
                 return None

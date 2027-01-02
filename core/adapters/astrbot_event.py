@@ -141,7 +141,7 @@ async def dispatch_event_hook(
 
         try:
             if event.is_stopped():
-                logger.info(f"[主动消息] 钩子 {handler_name} 终止了事件传播喵。")
+                logger.debug(f"[主动消息] 钩子 {handler_name} 终止了事件传播喵。")
                 return True
         except Exception:
             continue
@@ -182,6 +182,7 @@ class ProactiveMessageEvent(_EventBase):  # type: ignore[misc, valid-type]
         self._proactive_persist_history = persist_history
         self.proactive_sent_chains: list[MessageChain] = []
         self.proactive_send_failed = False
+        self.proactive_core_fallback = False
 
         message_obj = AstrBotMessage()
         message_obj.type = message_type
@@ -257,7 +258,8 @@ class ProactiveMessageEvent(_EventBase):  # type: ignore[misc, valid-type]
             # 只有确实尝试过直发才说“直发未成功”；否则说明直发条件不满足
             # （平台实例缺失/未运行，或当前版本不提供 MessageSession）。
             if sent:
-                logger.info(
+                self.proactive_core_fallback = True
+                logger.debug(
                     "[主动消息] 平台直发未成功，已由核心 API 兜底送达喵。"
                     if tried_platform
                     else "[主动消息] 直发条件不满足，已由核心 API 直接送达喵。"

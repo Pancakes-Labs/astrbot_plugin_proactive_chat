@@ -99,7 +99,7 @@ class ContextStage(BaseStage):
         _expose_platform_meta(ctx, sources_meta)
 
         if persona is not None and getattr(persona, "disabled", False):
-            logger.info(
+            logger.debug(
                 f"[主动消息] {plugin.session_service.get_session_log_str(effective_session_id)} 已禁用插件人格注入喵。"
             )
 
@@ -122,7 +122,17 @@ class ContextStage(BaseStage):
             "timestamp": time.time(),
         }
 
-        _log_summary(effective_session_id, context_settings, sources_meta, blocks)
+        _log_summary(ctx, effective_session_id, context_settings, sources_meta, blocks)
+        rep = ctx.report
+        rep.context_loaded = True
+        rep.new_conversation = bool(target.created)
+        rep.trimmed = bool(trimmed)
+        if persona is not None and getattr(persona, "disabled", False):
+            rep.persona_text = "未注入（显式禁用人格）"
+        elif persona is not None:
+            rep.persona_text = f"{persona.display_name} · {persona.source_label}"
+        else:
+            rep.persona_text = "默认人格"
         _track_prepared(plugin, ctx, session_config, target)
         logger.debug("[主动消息] 上下文准备完成喵。")
         return StageResult.CONTINUE
@@ -208,19 +218,27 @@ def _expose_platform_meta(ctx, sources_meta: dict[str, dict[str, Any]]) -> None:
 
 
 def _log_summary(
+    ctx: Any,
     session_id: str,
     context_settings: dict[str, Any],
     sources_meta: dict[str, dict[str, Any]],
     blocks: list[ContextBlock],
 ) -> None:
-    """输出与旧实现逐字一致的汇总日志，保证排障体验不退化。"""
+    """回填报表上下文指标并输出 DEBUG 明细日志。"""
     conversation_count = _pure_history_count(blocks)
     platform_meta = sources_meta.get("platform_history") or {}
     mode = normalize_mode(
         context_settings.get("source_mode", "auto"),
         context_settings.get("_session_type", ""),
     )
-    logger.info(
+    rep = getattr(ctx, "report", None)
+    if rep is not None:
+        rep.context_mode_label = mode_label(mode)
+        rep.history_count = conversation_count
+        rep.history_injected = bool(ctx.contexts.include_history)
+        rep.platform_records = int(platform_meta.get("records_count", 0) or 0)
+        rep.platform_injected = int(platform_meta.get("injected_count", 0) or 0)
+    logger.debug(
         f"[主动消息] 上下文注入来源：{mode_label(mode)}，读取到对话历史 {conversation_count} 条，"
         f"平台流水原始记录 {platform_meta.get('records_count', 0)} 条，注入上下文 {platform_meta.get('injected_count', 0)} 条，"
         f"平台流水上下文长度 {platform_meta.get('chars', 0)} 字喵。"

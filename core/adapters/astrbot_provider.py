@@ -299,7 +299,7 @@ async def _invoke_provider_rounds(
                 break
             req.func_tool = None
             req.tool_calls_result = tool_calls_result
-            logger.info(
+            logger.debug(
                 f"[主动消息] 模型请求调用工具 {list(response.tools_call_name)}，"
                 "当前版本的主动消息插件暂不支持执行，已回灌不可用提示并重试纯文本生成喵。"
             )
@@ -307,7 +307,7 @@ async def _invoke_provider_rounds(
             # 载荷可解析说明正文是确定性的，下游清洗能还原出来。
             # 此时保留首次响应即可，重试反而会丢掉这段内容并多花一次调用。
             if extract_payload_text(completion_text):
-                logger.info(
+                logger.debug(
                     "[主动消息] 模型返回了文本形式的工具调用标记，但其载荷可解析，"
                     "已保留首次响应交由清洗还原喵。"
                 )
