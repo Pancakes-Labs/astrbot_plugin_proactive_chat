@@ -33,7 +33,7 @@ from ..services.prompt_admin_service import (
 # 注意：WebSocket / FileResponse / JSONResponse 必须在模块全局命名空间可用。
 try:  # pragma: no cover - 取决于是否安装 FastAPI
     from fastapi import BackgroundTasks, Request, WebSocket, WebSocketDisconnect
-    from fastapi.responses import FileResponse, JSONResponse
+    from fastapi.responses import FileResponse, JSONResponse, PlainTextResponse
 except ImportError:  # pragma: no cover
     BackgroundTasks = None  # type: ignore[assignment,misc]
     Request = Any  # type: ignore[assignment,misc]
@@ -41,6 +41,7 @@ except ImportError:  # pragma: no cover
     WebSocketDisconnect = Exception  # type: ignore[assignment,misc]
     FileResponse = None  # type: ignore[assignment,misc]
     JSONResponse = None  # type: ignore[assignment,misc]
+    PlainTextResponse = None  # type: ignore[assignment,misc]
 
 # 写操作接口统一要求带一个跨站页面无法伪造的请求头：带自定义头的请求必然
 # 触发 CORS 预检，而预检不会放行未列出的来源，因此即使未设置 WebUI 密码，
@@ -1223,6 +1224,56 @@ class ApiRoutes:
                 "session": normalized,
                 "message": "已按当前配置重新开始计时",
             }
+
+        # ------------------------------------------------------------------
+        # 日志中心
+        # ------------------------------------------------------------------
+        def _get_log_center():
+            return getattr(plugin, "log_center", None)
+
+        @app.get("/api/logs")
+        async def get_logs_snapshot():
+            center = _get_log_center()
+            if center is None:
+                return {
+                    "cards": [],
+                    "alerts": [],
+                    "logs": [],
+                    "meta": {"total_cards": 0, "total_alerts": 0},
+                }
+            return center.snapshot()
+
+        @app.get("/api/logs/context")
+        async def get_logs_context(
+            start_ts: float,
+            end_ts: float,
+            session_id: str = "",
+        ):
+            center = _get_log_center()
+            if center is None:
+                return {"items": []}
+            items = center.query_context(start_ts, end_ts, session_id=session_id)
+            return {"items": items}
+
+        @app.delete("/api/logs")
+        async def clear_logs():
+            center = _get_log_center()
+            if center is None:
+                return {"ok": False, "error": "日志中心不可用"}
+            result = center.clear()
+            return {"ok": True, **result}
+
+        @app.get("/api/logs/export")
+        async def export_logs(desensitize: bool = False):
+            center = _get_log_center()
+            text = center.export_ndjson(desensitize=desensitize) if center else ""
+            return PlainTextResponse(
+                text,
+                media_type="application/x-ndjson; charset=utf-8",
+                headers={
+                    "Content-Disposition": "attachment; filename=proactive-chat-logs.ndjson"
+                },
+            )
 
         async def _build_full_update_payload() -> dict[str, Any]:
             """构建 WebSocket 全量快照，状态与任务共用一次人格解析。"""
