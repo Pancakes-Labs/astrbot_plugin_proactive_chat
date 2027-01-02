@@ -107,7 +107,10 @@ class PromptStage(BaseStage):
             ctx, session_config, session_type
         )
         if main_template:
-            logger.info(
+            ctx.report.template_name = str(main_template.get("name") or "(未命名)")
+            ctx.report.template_source = source_label
+            ctx.report.template_weight = main_template.get("weight")
+            logger.debug(
                 f"[主动消息] 本轮实际使用提示词模板："
                 f"{main_template.get('name') or '(未命名)'}"
                 f"（权重为 {main_template.get('weight')}，来源为{source_label}）喵。"
@@ -116,6 +119,8 @@ class PromptStage(BaseStage):
                 f"prompt_template:{main_template.get('id') or '-'}:{trace_source}"
             )
         else:
+            ctx.report.template_name = "无可用模板（仅内置层）"
+            ctx.report.template_source = "兜底"
             logger.warning(
                 "[主动消息] 没有可用的提示词模板，本轮将只使用内置场景层与约束层喵。"
             )
@@ -186,6 +191,7 @@ class PromptStage(BaseStage):
         for part in extra_parts:
             ctx.prompts.add_extra(part, source=self.name)
 
+        ctx.report.prompt_chars = len(ctx.prompts.merge_text())
         return StageResult.CONTINUE
 
     async def _resolve_template(
