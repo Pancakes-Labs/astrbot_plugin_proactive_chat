@@ -80,6 +80,7 @@ class RunReport:
     media_sent: dict[str, int] = field(default_factory=dict)
     media_degraded: int = 0
     dropped_count: int = 0
+    dropped_summary: str = ""
     via_core_fallback: bool = False
     delivered_text: str = ""
 

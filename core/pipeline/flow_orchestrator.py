@@ -296,11 +296,7 @@ class FlowOrchestrator:
             # 只有手动触发才持有该占用。
             if trigger is TriggerSource.MANUAL:
                 await self.clear_manual_trigger_state(normalized_session_id)
-            if (
-                ctx is not None
-                and not ctx.report.defer_print
-                and not getattr(plugin, "_terminating", False)
-            ):
+            if ctx is not None and not ctx.report.defer_print:
                 self.emit_run_report(ctx)
         return ctx
 
@@ -310,7 +306,6 @@ class FlowOrchestrator:
             return
         import time
 
-        ctx.report.printed = True
         ctx.report.finished_mono = time.monotonic()
         session_id = ctx.session_id
         try:
@@ -357,6 +352,7 @@ class FlowOrchestrator:
 
         try:
             print_run_report(self.plugin, ctx)
+            ctx.report.printed = True
         except Exception as e:
             logger.debug(f"[主动消息] 打印主动消息执行报表失败喵: {e}")
 

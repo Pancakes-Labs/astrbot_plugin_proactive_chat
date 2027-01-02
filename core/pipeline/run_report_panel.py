@@ -6,6 +6,7 @@
 
 from __future__ import annotations
 
+import re
 from typing import Any
 
 from astrbot.api import logger
@@ -78,17 +79,29 @@ _REASON_LABELS = {
 }
 
 
+# 清除 ANSI CSI/OSC 序列与 C0/C1 控制字符，防止模型输出或会话名操纵终端显示。
+_CONTROL_RE = re.compile(
+    r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b\[[0-?]*[ -/]*[@-~]|\x1b[@-_]|[\x00-\x1f\x7f-\x9f]"
+)
+
+
+def _safe_text(text: Any) -> str:
+    return _CONTROL_RE.sub("", str(text or ""))
+
+
+def _one_line(text: Any) -> str:
+    return " ".join(_safe_text(text).split())
+
+
 def _kv_rows(panel: _PanelBuilder, rows: list[tuple[str, str]]) -> None:
     if not rows:
         return
     key_width = 14
     value_width = max(8, panel.inner - 1 - key_width - 2)
     for key, value in rows:
-        panel.row(f"{_pad(key, key_width)}  {_ellipsize(str(value), value_width)}")
-
-
-def _one_line(text: Any) -> str:
-    return " ".join(str(text or "").split())
+        panel.row(
+            f"{_pad(_one_line(key), key_width)}  {_ellipsize(_one_line(value), value_width)}"
+        )
 
 
 def _format_duration(seconds: float) -> str:
@@ -283,6 +296,8 @@ class RunReportPanel:
         elif rep.tts_requested or rep.tts_skipped:
             parts.append("语音未发")
         parts.append(f"降级 {rep.media_degraded} · 剥离 {rep.dropped_count}")
+        if rep.dropped_count and rep.dropped_summary:
+            parts.append(f"剥离项 {rep.dropped_summary}")
         return " · ".join(parts)
 
     def _archive_text(self) -> str:
@@ -528,7 +543,14 @@ class RunReportPanel:
                 )
             _kv_rows(panel, gen_rows)
 
-            if kind == "blocked_after_gen":
+            if kind == "error":
+                panel.divider()
+                panel.row("🚨 失败详情")
+                err_rows: list[tuple[str, str]] = [("❗ 失败原因", self._reason_text())]
+                if rep.detail_text and rep.detail_text not in err_rows[0][1]:
+                    err_rows.append(("📝 补充说明", rep.detail_text))
+                _kv_rows(panel, err_rows)
+            elif kind == "blocked_after_gen":
                 panel.divider()
                 panel.row("🚫 拦截详情")
                 _kv_rows(panel, [("🚫 拦截原因", self._reason_text())])
@@ -607,7 +629,9 @@ def build_mini_card(
     key_width = 11
     value_width = max(8, panel.inner - 1 - key_width - 2)
     for key, value in rows:
-        panel.row(f"{_pad(key, key_width)} {_ellipsize(str(value), value_width)}")
+        panel.row(
+            f"{_pad(_one_line(key), key_width)} {_ellipsize(_one_line(value), value_width)}"
+        )
     panel.bottom()
     return panel.lines
 

@@ -28,7 +28,38 @@ class DeliverStage(BaseStage):
         try:
             return await self._run_delivery(ctx)
         finally:
+            self._sync_report(ctx)
             ctx.report.deliver_finished_mono = time.monotonic()
+
+    @staticmethod
+    def _sync_report(ctx) -> None:
+        report = getattr(ctx, "delivery", None)
+        if report is None:
+            return
+        rep = ctx.report
+        rep.sent = bool(report.sent)
+        rep.segment_count = int(report.segment_count or 0)
+        rep.text_segment_count = int(report.text_segment_count or 0)
+        rep.segmented = bool(report.segmented)
+        rep.voice_sent = bool(report.voice_sent)
+        rep.tts_skipped = bool(report.tts_skipped)
+        rep.media_sent = dict(report.media_sent or {})
+        rep.media_degraded = int(report.media_degraded or 0)
+        rep.dropped_count = len(report.dropped_components or [])
+        if rep.dropped_count:
+            parts = []
+            for item in report.dropped_components[:5]:
+                comp = str(item.get("component") or "未知组件")
+                reason = str(item.get("reason") or "策略限制")
+                parts.append(f"{comp}({reason})")
+            suffix = " 等" if rep.dropped_count > 5 else ""
+            rep.dropped_summary = "、".join(parts) + suffix
+        rep.delivered_text = str(report.delivered_text or "")
+        rep.plan_blocked_reason = str(report.metadata.get("plan_blocked_reason") or "")
+        rep.tts_requested = bool(report.metadata.get("tts_requested", False))
+        rep.via_core_fallback = bool(
+            getattr(ctx.event, "proactive_core_fallback", False)
+        )
 
     async def _run_delivery(self, ctx) -> StageResult:
         plugin = self.orchestrator.plugin
@@ -56,22 +87,8 @@ class DeliverStage(BaseStage):
             )
             is True
         )
+        self._sync_report(ctx)
         rep = ctx.report
-        rep.sent = bool(report.sent)
-        rep.segment_count = int(report.segment_count or 0)
-        rep.text_segment_count = int(report.text_segment_count or 0)
-        rep.segmented = bool(report.segmented)
-        rep.voice_sent = bool(report.voice_sent)
-        rep.tts_skipped = bool(report.tts_skipped)
-        rep.media_sent = dict(report.media_sent or {})
-        rep.media_degraded = int(report.media_degraded or 0)
-        rep.dropped_count = len(report.dropped_components or [])
-        rep.delivered_text = str(report.delivered_text or "")
-        rep.plan_blocked_reason = str(report.metadata.get("plan_blocked_reason") or "")
-        rep.tts_requested = bool(report.metadata.get("tts_requested", False))
-        rep.via_core_fallback = bool(
-            getattr(ctx.event, "proactive_core_fallback", False)
-        )
         if not sent_ok:
             rep.outcome_code = "send_failed"
             logger.warning(

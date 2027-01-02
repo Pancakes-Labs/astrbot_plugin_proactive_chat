@@ -1413,9 +1413,11 @@ class SchedulerService:
                 session_id,
                 "独立计时器自然到点",
                 started_mono,
-                "send_failed",
-                detail_text=f"{type(e).__name__}: {e}",
+                "",
             )
+            rep.stage_exit = "exception"
+            rep.pre_blocked = False
+            rep.abort_reason = f"{type(e).__name__}: {e}"
             result = {
                 "status": "failed",
                 "reason": str(e),
@@ -1486,9 +1488,11 @@ class SchedulerService:
                 session_id,
                 "手动触发独立链路",
                 started_mono,
-                "send_failed",
-                detail_text=f"{type(e).__name__}: {e}",
+                "",
             )
+            rep.stage_exit = "exception"
+            rep.pre_blocked = False
+            rep.abort_reason = f"{type(e).__name__}: {e}"
             result = {"status": "failed", "reason": str(e), "report_source": rep}
         finally:
             if acquired:
@@ -1754,7 +1758,21 @@ class SchedulerService:
             ):
                 if key in payload:
                     schedule_fields[key] = payload[key]
-        return {"run_date": job.next_run_time, "fields": schedule_fields}
+        job_args = list(getattr(job, "args", None) or [])
+        trigger = (
+            job_args[1]
+            if len(job_args) > 1 and isinstance(job_args[1], TriggerSource)
+            else TriggerSource.SCHEDULE
+        )
+        trigger_detail = (
+            job_args[2] if len(job_args) > 2 and isinstance(job_args[2], str) else ""
+        )
+        return {
+            "run_date": job.next_run_time,
+            "fields": schedule_fields,
+            "trigger": trigger,
+            "trigger_detail": trigger_detail,
+        }
 
     async def _restore_pending_job_after_independent(
         self, session_id: str, snapshot: dict[str, Any] | None
@@ -1778,7 +1796,13 @@ class SchedulerService:
                 return False
             if self.is_muted(plugin.session_data.get(session_id)):
                 return False
-            self.add_chat_job(session_id, run_date, resample_preset=False)
+            self.add_chat_job(
+                session_id,
+                run_date,
+                resample_preset=False,
+                trigger=snapshot.get("trigger", TriggerSource.SCHEDULE),
+                trigger_detail=str(snapshot.get("trigger_detail") or ""),
+            )
             fields = snapshot.get("fields") or {}
             if fields:
                 async with plugin.data_lock:

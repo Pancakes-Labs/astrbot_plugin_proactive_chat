@@ -82,12 +82,17 @@ class ToolLoopStage(BaseStage):
             outcome.fallback_index or trace.get("fallback_index") or 0
         )
         rep.failures_count = len(outcome.failures or trace.get("failures") or [])
-        rep.tool_calls_count = len(outcome.tool_calls)
+        rep.tool_calls_count = int(
+            trace.get("tool_call_count", len(outcome.tool_calls)) or 0
+        )
         rep.tool_rounds = int(getattr(outcome, "tool_rounds", 0) or 0)
-        rep.tool_names = [
-            str(getattr(record, "name", "") or "-")
-            for record in list(outcome.tool_calls or [])
-        ]
+        rep.tool_names = list(
+            trace.get("tool_names")
+            or [
+                str(getattr(record, "name", "") or "-")
+                for record in list(outcome.tool_calls or [])
+            ]
+        )
         rep.generated_chars = len(outcome.text) or sum(
             len(text_of(comp)) for comp in (outcome.chain or [])
         )

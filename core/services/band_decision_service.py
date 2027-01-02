@@ -29,6 +29,7 @@ from ..domain.band_decision_prompt import (
 )
 from ..domain.config_keys import ENABLED_KEY
 from ..domain.content_text import reduce_segment_text
+from ..domain.domain_enums import TriggerSource
 from ..domain.history_marker import BARE_MARKER, MARKER_PREFIX
 from ..domain.model_scene import ModelScene
 from ..domain.schedule_band import (
@@ -588,11 +589,30 @@ class BandDecisionService:
 
         # 先登记任务再写状态字段：登记失败时旧兜底任务与旧状态保持一致。
         # 同一轮次只改触发时间：沿用已有提示词预选，避免重复抽一次模板。
+        # 同时继承原任务触发来源与详情（如静默自动触发），避免被默认 SCHEDULE 覆盖。
+        trigger = TriggerSource.SCHEDULE
+        trigger_detail = ""
+        try:
+            job = plugin.scheduler.get_job(session_id)
+            args = list(getattr(job, "args", None) or []) if job is not None else []
+            if len(args) > 1 and args[1] is not None:
+                trigger = (
+                    args[1]
+                    if isinstance(args[1], TriggerSource)
+                    else TriggerSource(args[1])
+                )
+            if len(args) > 2 and isinstance(args[2], str):
+                trigger_detail = args[2]
+        except Exception:
+            trigger = TriggerSource.SCHEDULE
+            trigger_detail = ""
         plugin.scheduler_service.add_chat_job(
             session_id,
             run_date,
             scheduled_at=scheduled_at,
             resample_preset=False,
+            trigger=trigger,
+            trigger_detail=trigger_detail,
         )
         session_payload["next_trigger_time"] = next_trigger_time
         session_payload["last_scheduled_at"] = scheduled_at

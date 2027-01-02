@@ -32,6 +32,9 @@ def build_context(
     ctx.report.session_id = session_id
     ctx.report.trigger = trigger
     ctx.report.started_mono = time.monotonic()
-    ctx.report.unanswered_before = int(unanswered_count or 0)
+    try:
+        ctx.report.unanswered_before = max(0, int(unanswered_count or 0))
+    except (TypeError, ValueError):
+        ctx.report.unanswered_before = 0
     ctx.report.defer_print = trigger is TriggerSource.GROUP_INDEPENDENT
     return ctx

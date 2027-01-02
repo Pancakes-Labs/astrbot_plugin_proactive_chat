@@ -66,6 +66,24 @@ def _provider_default_model(provider: Any) -> str:
     return str(getattr(provider, "model_name", "") or "")
 
 
+def _override_model(provider: Any) -> str:
+    """读取模型覆盖包装器上声明的模型名（若有）。"""
+    value = getattr(provider, "_model", "") if provider is not None else ""
+    return str(value) if isinstance(value, str) else ""
+
+
+def _response_model(response: Any) -> str:
+    if response is None:
+        return ""
+    for attr in ("model", "model_name"):
+        value = getattr(response, attr, None)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    raw = getattr(response, "raw_completion", None)
+    value = getattr(raw, "model", None) if raw is not None else None
+    return value.strip() if isinstance(value, str) and value.strip() else ""
+
+
 class ToolLoopService:
     """链式工具调用的用例编排。"""
 
@@ -335,10 +353,15 @@ class ToolLoopService:
             outcome.final_user_prompt = (
                 getattr(result, "actual_prompt", "") if result else ""
             ) or final_user_prompt
-            if not outcome.model:
-                outcome.model = _provider_default_model(effective_provider)
-            if not outcome.fallback_index and fallback_index:
-                outcome.fallback_index = fallback_index
+            model_name = self._resolve_effective_model(
+                effective_provider,
+                fallback_index,
+                primary_candidate,
+                fallbacks,
+                result,
+            )
+            outcome.model = model_name
+            outcome.fallback_index = fallback_index
         self._fill_trace(
             trace,
             effective_provider,
@@ -347,6 +370,13 @@ class ToolLoopService:
             candidate=primary_candidate,
             error=result.error_text if result else "",
         )
+        if isinstance(trace, dict):
+            trace["model"] = model_name
+            trace["tool_call_count"] = len(collector.tool_calls)
+            trace["tool_names"] = [
+                str(getattr(record, "name", "") or "-")
+                for record in collector.tool_calls
+            ]
         self._report(
             policy,
             collector,
@@ -469,6 +499,32 @@ class ToolLoopService:
                 )
             )
         )
+
+    @staticmethod
+    def _resolve_effective_model(
+        effective: Any,
+        fallback_index: int,
+        primary_candidate: Any,
+        fallbacks: list,
+        result: AgentRunResult | None,
+    ) -> str:
+        """按实际生效的 Provider/候选解析真实模型名，避免回退后误报主候选模型。"""
+        resp_model = _response_model(getattr(result, "final_response", None))
+        if resp_model:
+            return resp_model
+        override = _override_model(effective)
+        if override:
+            return override
+        cand = None
+        if fallback_index == 0:
+            cand = primary_candidate
+        else:
+            for _, item in fallbacks or []:
+                if int(getattr(item, "index", 0) or 0) == fallback_index:
+                    cand = item
+                    break
+        cand_model = str(getattr(cand, "model", "") or "") if cand else ""
+        return cand_model or _provider_default_model(effective)
 
     @staticmethod
     def _fallback_index(effective: Any, primary: Any, fallbacks: list) -> int:
@@ -626,7 +682,9 @@ class ToolLoopService:
             trace["provider_id"] = _provider_id(provider)
             trace["provider_type"] = type(provider).__name__
         cand_model = str(getattr(candidate, "model", "") or "") if candidate else ""
-        trace["model"] = cand_model or _provider_default_model(provider)
+        trace["model"] = (
+            _override_model(provider) or cand_model or _provider_default_model(provider)
+        )
         if error:
             trace["error"] = error
 
